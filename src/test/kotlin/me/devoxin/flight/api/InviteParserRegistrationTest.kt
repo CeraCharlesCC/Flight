@@ -14,7 +14,6 @@ import net.dv8tion.jda.api.entities.channel.ChannelType
 import net.dv8tion.jda.api.entities.channel.unions.MessageChannelUnion
 import net.dv8tion.jda.api.events.message.MessageReceivedEvent
 import java.lang.reflect.Proxy
-import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
@@ -24,9 +23,6 @@ import kotlin.test.assertNull
 import kotlin.test.assertSame
 
 class InviteParserRegistrationTest {
-    @AfterTest
-    fun clearParsers() = ArgParser.parsers.clear()
-
     @Test
     fun `default invite parser returns the deferred Flight invite wrapper`() {
         val cog = DeferredInviteRegressionCog()
@@ -36,8 +32,8 @@ class InviteParserRegistrationTest {
             .register(cog)
             .build()
         try {
-            assertNotNull(ArgParser.parsers[Invite::class.java])
-            assertNull(ArgParser.parsers[net.dv8tion.jda.api.entities.Invite::class.java])
+            assertNotNull(client.parsers[Invite::class.java])
+            assertNull(client.parsers[net.dv8tion.jda.api.entities.Invite::class.java])
             val command = client.commands.findMessageCommand("deferred_invite")!!
             val ctx = inviteContext(client, command)
             val parsed = ArgParser.parseArguments(command, ctx, listOf("discord.gg/example"), ' ')
@@ -52,7 +48,6 @@ class InviteParserRegistrationTest {
 
     @Test
     fun `JDA invite parameters fail registration with actionable guidance`() {
-        CommandClient.builder().registerDefaultParsers()
         val registry = CommandRegistry()
 
         val error = assertFailsWith<IllegalStateException> { registry.register(JdaInviteRegressionCog()) }
@@ -61,6 +56,28 @@ class InviteParserRegistrationTest {
         assertContains(error.message!!, "me.devoxin.flight.api.arguments.types.Invite")
         assertContains(error.message!!, "custom parser")
         assertEquals(0, registry.size)
+    }
+
+    @Test
+    fun `custom JDA invite parser permits registration only in its own client`() {
+        val parser = object : Parser<net.dv8tion.jda.api.entities.Invite> {
+            override fun parse(ctx: MessageContext, param: String): net.dv8tion.jda.api.entities.Invite? = null
+        }
+        val builder = CommandClient.builder()
+            .configureDefaultHelpCommand { enabled = false }
+            .registerDefaultParsers()
+        val before = builder.build()
+        builder.addCustomParser(parser)
+        val after = builder.build()
+        try {
+            assertFailsWith<IllegalStateException> { before.commands.register(JdaInviteRegressionCog()) }
+            after.commands.register(JdaInviteRegressionCog())
+            assertEquals(1, after.commands.size)
+            assertFailsWith<IllegalStateException> { CommandRegistry().register(JdaInviteRegressionCog()) }
+        } finally {
+            before.shutdown()
+            after.shutdown()
+        }
     }
 
     @Test

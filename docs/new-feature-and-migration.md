@@ -148,6 +148,10 @@ class PingCog : Cog {
 
 `Context.respond(...)` is the recommended default because it safely handles both message replies and interaction responses.
 
+### Interaction response sequencing
+
+Flight serializes response operations through the same `InteractionContext`. A pending defer or initial reply is allowed to finish before a later `respond` selects an initial reply, original edit, or follow-up. On failure, the next operation re-evaluates the acknowledgement state. Direct calls to the underlying JDA event or hook are outside this sequencing guarantee.
+
 ## Context menus
 
 Flight supports Discord user and message context-menu commands.
@@ -236,10 +240,14 @@ Handler rules:
 - handlers are resolved during cog registration, not at first runtime use
 - the handler receives the concrete cog type declared in its generic parameter
 - registration fails fast if the handler cannot be instantiated or is attached to the wrong cog type
+- autocomplete uses the same built-in command access checks and `Cog.localCheck` as execution; denied requests receive empty choices
+- shared adapter authorization belongs in `onCommandAccessCheck`, not `onCommandPreInvoke` (which remains execution-only); checks run before invocation hooks and should be side-effect free
+- autocomplete checks receive an `AutocompleteContext` with `ContextType.SLASH`, not a `SlashContext`; inspect its event if needed, and do not send message responses from checks
+- autocomplete does not consume command cooldowns or run pre/post-invocation hooks
 
 ## Prefix commands and argument parsing
 
-Message commands are still supported. Prefix parsing is opt-in through builder prefixes, and argument parsing uses registered parsers.
+Message commands are still supported. Prefix parsing is opt-in through builder prefixes, and argument parsing uses registered parsers. Parser mappings belong to each builder and are snapshotted when a client is built; later registration on the builder affects only subsequent clients.
 
 ```kotlin
 class MathCog : Cog {

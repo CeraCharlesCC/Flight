@@ -1,8 +1,8 @@
 package me.devoxin.flight.api
 
-import me.devoxin.flight.api.check.CheckType
 import me.devoxin.flight.api.command.CommandRegistry
 import me.devoxin.flight.api.context.Context
+import me.devoxin.flight.api.context.AutocompleteContext
 import me.devoxin.flight.api.context.ContextType
 import me.devoxin.flight.api.context.InteractionContext
 import me.devoxin.flight.api.context.MessageCommandContext
@@ -22,14 +22,15 @@ import me.devoxin.flight.api.sync.CommandSyncOptions
 import me.devoxin.flight.api.sync.CommandSyncPlan
 import me.devoxin.flight.api.sync.CommandSyncResult
 import me.devoxin.flight.internal.arguments.ArgParser
-import me.devoxin.flight.internal.entities.WaitingEvent
+import me.devoxin.flight.internal.events.EventWaiter
 import me.devoxin.flight.internal.execution.CommandExecutionCoordinator
+import me.devoxin.flight.internal.execution.CommandAccessChecks
+import me.devoxin.flight.internal.parsers.Parser
 import me.devoxin.flight.internal.sync.CommandSyncExecutor
 import me.devoxin.flight.internal.sync.CommandSyncPlanner
 import me.devoxin.flight.internal.sync.JdaCommandSyncBackend
 import net.dv8tion.jda.api.JDA
 import net.dv8tion.jda.api.entities.Message
-import net.dv8tion.jda.api.entities.channel.middleman.StandardGuildMessageChannel
 import net.dv8tion.jda.api.events.Event
 import net.dv8tion.jda.api.events.GenericEvent
 import net.dv8tion.jda.api.events.interaction.command.CommandAutoCompleteInteractionEvent
@@ -40,10 +41,9 @@ import net.dv8tion.jda.api.events.message.MessageReceivedEvent
 import net.dv8tion.jda.api.events.session.ReadyEvent
 import net.dv8tion.jda.api.hooks.SubscribeEvent
 import org.slf4j.LoggerFactory
+import java.util.Collections
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.Executors
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 import kotlin.reflect.KParameter
 
@@ -53,14 +53,17 @@ class CommandClient(
     private val ignoreBots: Boolean,
     private val eventListeners: List<CommandEventAdapter>,
     executionOptions: CommandExecutionOptions,
-    val ownerIds: MutableSet<Long>,
+    ownerIds: MutableSet<Long>,
     val commandLocalizationProvider: CommandLocalizationProvider? = null,
-    val errorHandler: CommandErrorHandler? = null
+    val errorHandler: CommandErrorHandler? = null,
+    parsers: Map<Class<*>, Parser<*>> = emptyMap()
 ) {
-    private val waiterScheduler = Executors.newSingleThreadScheduledExecutor()
-    private val pendingEvents = ConcurrentHashMap<Class<*>, MutableSet<WaitingEvent<*>>>()
+    private val eventWaiter = EventWaiter()
     private val executionCoordinator = CommandExecutionCoordinator(executionOptions)
-    val commands = CommandRegistry()
+    val ownerIds: MutableSet<Long> = ConcurrentHashMap.newKeySet<Long>().apply { addAll(ownerIds) }
+    internal val parsers: Map<Class<*>, Parser<*>> = Collections.unmodifiableMap(HashMap(parsers))
+    val commands = CommandRegistry(this.parsers)
+    private val accessChecks = CommandAccessChecks(this.ownerIds, eventListeners)
 
     /**
      * Checks whether the provided [message] is a command.
@@ -84,11 +87,11 @@ class CommandClient(
     }
 
     /**
-     * Shuts down the internal waiter scheduler.
+     * Cancels pending event waiters and command executions and shuts down client-owned schedulers.
      */
     fun shutdown() {
         executionCoordinator.shutdown()
-        waiterScheduler.shutdown()
+        eventWaiter.shutdown()
         cooldownProvider.shutdown()
     }
 
@@ -209,7 +212,13 @@ class CommandClient(
             return
         }
 
-        val arguments = resolveArguments()
+        val arguments = try {
+            resolveArguments()
+        } catch (e: BadArgument) {
+            return handleFailure(CommandFailure.BadArgumentFailure(ctx, command, e)) { it.onBadArgument(ctx, command, e) }
+        } catch (e: Throwable) {
+            return handleFailure(CommandFailure.ParseFailure(ctx, command, e)) { it.onParseError(ctx, command, e) }
+        }
 
         if (!tryAcquireCooldown(command, ctx)) {
             return
@@ -232,21 +241,46 @@ class CommandClient(
         val subcommand = command.findSubcommand(event.subcommandGroup, event.subcommandName, ContextType.SLASH)
 
         val executable = when {
-            event.subcommandGroup != null || event.subcommandName != null -> subcommand ?: return
+            event.subcommandGroup != null || event.subcommandName != null -> subcommand ?: return replyEmptyChoices(event)
             else -> command
         }
         val argument = executable.arguments.find { it.slashFriendlyName == event.focusedOption.name }
-            ?: return
+            ?: return replyEmptyChoices(event)
 
-        val cb = { err: Throwable? ->
-            if (err != null) {
-                handleFailure(
-                    CommandFailure.AutocompleteFailure(event, err)
-                ) { it.onAutocompleteError(event, err) }
-            }
+        if (!argument.autocompleteSupported) {
+            replyEmptyChoices(event)
+            return
         }
 
-        executionCoordinator.executeAutocomplete(argument, event, cb)
+        val accessFailure = try {
+            accessChecks.check(AutocompleteContext(this, event, executable), command)
+        } catch (error: Throwable) {
+            replyEmptyChoices(event)
+            reportAutocompleteFailure(event, error)
+            return
+        }
+        if (accessFailure != null) {
+            replyEmptyChoices(event)
+            return
+        }
+
+        executionCoordinator.executeAutocomplete(argument, event) { error ->
+            if (error != null) reportAutocompleteFailure(event, error)
+        }
+    }
+
+    private fun replyEmptyChoices(event: CommandAutoCompleteInteractionEvent) {
+        try {
+            event.replyChoices(emptyList()).submit().whenComplete { _, error ->
+                if (error != null) reportAutocompleteFailure(event, error)
+            }
+        } catch (error: Throwable) {
+            reportAutocompleteFailure(event, error)
+        }
+    }
+
+    private fun reportAutocompleteFailure(event: CommandAutoCompleteInteractionEvent, error: Throwable) {
+        handleFailure(CommandFailure.AutocompleteFailure(event, error)) { it.onAutocompleteError(event, error) }
     }
 
     private fun resolveTrigger(message: Message): String? {
@@ -272,7 +306,7 @@ class CommandClient(
     // +-------------------+
     @SubscribeEvent
     fun onEvent(event: GenericEvent) {
-        onGenericEvent(event)
+        if (event is Event) eventWaiter.dispatch(event)
 
         try {
             when (event) {
@@ -297,34 +331,6 @@ class CommandClient(
         }
     }
 
-    private fun onGenericEvent(event: GenericEvent) {
-        if (event !is Event) {
-            return
-        }
-
-        val matched = mutableListOf<WaitingEvent<*>>()
-        var eventType: Class<*>? = event::class.java
-
-        while (eventType != null && Event::class.java.isAssignableFrom(eventType)) {
-            pendingEvents.computeIfPresent(eventType) { _, events ->
-                events.removeIf { waiter ->
-                    if (waiter.check(event)) {
-                        matched += waiter
-                        true
-                    } else {
-                        false
-                    }
-                }
-
-                if (events.isEmpty()) null else events
-            }
-
-            eventType = eventType.superclass
-        }
-
-        matched.forEach { it.accept(event) }
-    }
-
     inline fun <reified T : Event> waitFor(
         noinline predicate: (T) -> Boolean,
         timeout: Long
@@ -335,33 +341,15 @@ class CommandClient(
     /**
      * Completes once for an [event] or any subclass that passes [predicate].
      * A positive [timeout] is measured in milliseconds; otherwise the waiter has no timeout.
-     * An expired waiter completes exceptionally with [TimeoutException].
+     * An expired waiter completes exceptionally with [TimeoutException]. Shutdown cancels pending waiters;
+     * new registrations after shutdown fail immediately. A throwing predicate fails only its own future.
      */
     fun <T : Event> waitFor(
         event: Class<T>,
         predicate: (T) -> Boolean,
         timeout: Long
     ): CompletableFuture<T> {
-        val future = CompletableFuture<T>()
-        val we = WaitingEvent(event, predicate, future)
-
-        pendingEvents.compute(event) { _, existing ->
-            (existing ?: ConcurrentHashMap.newKeySet<WaitingEvent<*>>()).apply { add(we) }
-        }
-
-        if (timeout > 0) {
-            waiterScheduler.schedule({
-                if (!future.isDone) {
-                    future.completeExceptionally(TimeoutException())
-
-                    pendingEvents.compute(event) { _, existing ->
-                        existing?.apply { remove(we) }?.takeIf { it.isNotEmpty() }
-                    }
-                }
-            }, timeout, TimeUnit.MILLISECONDS)
-        }
-
-        return future
+        return eventWaiter.waitFor(event, predicate, timeout)
     }
 
     private fun dispatchSafely(invoker: (CommandEventAdapter) -> Unit) {
@@ -417,94 +405,18 @@ class CommandClient(
     }
 
     private fun shouldExecuteCommand(ctx: Context, cmd: CommandFunction): Boolean {
-        val props = cmd.properties
-        val subcommandProperties = (ctx.invokedCommand as? SubCommandFunction)?.properties
-        val requiresGuildContext = props.requiresGuildContext || subcommandProperties?.guildOnly == true
-
-        val contextType = ctx.contextType
-        if (!cmd.supportsContext(contextType)) {
-            handleFailure(
-                CommandFailure.CheckFailure(ctx, cmd, CheckType.EXECUTION_CONTEXT)
-            ) { it.onCheckFailed(ctx, cmd, CheckType.EXECUTION_CONTEXT) }
+        val failure = accessChecks.check(ctx, cmd)
+        if (failure != null) {
+            when (failure) {
+                is CommandFailure.CheckFailure -> handleFailure(failure) { it.onCheckFailed(ctx, cmd, failure.checkType) }
+                is CommandFailure.MissingUserPermissionsFailure -> handleFailure(failure) { it.onUserMissingPermissions(ctx, cmd, failure.permissions) }
+                is CommandFailure.MissingBotPermissionsFailure -> handleFailure(failure) { it.onBotMissingPermissions(ctx, cmd, failure.permissions) }
+                else -> error("Unexpected access failure: $failure")
+            }
             return false
         }
 
-        if (props.developerOnly && !ownerIds.contains(ctx.author.idLong)) {
-            handleFailure(
-                CommandFailure.CheckFailure(ctx, cmd, CheckType.DEVELOPER_CHECK)
-            ) { it.onCheckFailed(ctx, cmd, CheckType.DEVELOPER_CHECK) }
-            return false
-        }
-
-        if (!ctx.isFromGuild && requiresGuildContext) {
-            handleFailure(
-                CommandFailure.CheckFailure(ctx, cmd, CheckType.GUILD_CHECK)
-            ) { it.onCheckFailed(ctx, cmd, CheckType.GUILD_CHECK) }
-            return false
-        }
-
-        if (cmd.guildIds.isNotEmpty()) {
-            val guildId = ctx.guild?.idLong
-
-            if (guildId == null || guildId !in cmd.guildIds) {
-                handleFailure(
-                    CommandFailure.CheckFailure(ctx, cmd, CheckType.GUILD_ID_CHECK)
-                ) { it.onCheckFailed(ctx, cmd, CheckType.GUILD_ID_CHECK) }
-                return false
-            }
-        }
-
-        if (ctx.isFromGuild) {
-            if (props.userPermissions.isNotEmpty()) {
-                val userCheck = props.userPermissions.filterNot { ctx.member!!.hasPermission(ctx.guildChannel!!, it) }
-
-                if (userCheck.isNotEmpty()) {
-                    handleFailure(
-                        CommandFailure.MissingUserPermissionsFailure(ctx, cmd, userCheck)
-                    ) { it.onUserMissingPermissions(ctx, cmd, userCheck) }
-                    return false
-                }
-            }
-
-            if (props.botPermissions.isNotEmpty()) {
-                val botCheck =
-                    props.botPermissions.filterNot { ctx.guild!!.selfMember.hasPermission(ctx.guildChannel!!, it) }
-
-                if (botCheck.isNotEmpty()) {
-                    handleFailure(
-                        CommandFailure.MissingBotPermissionsFailure(ctx, cmd, botCheck)
-                    ) { it.onBotMissingPermissions(ctx, cmd, botCheck) }
-                    return false
-                }
-            }
-
-            if (props.nsfw && (ctx.guildChannel as? StandardGuildMessageChannel)?.isNSFW != true) {
-                handleFailure(
-                    CommandFailure.CheckFailure(ctx, cmd, CheckType.NSFW_CHECK)
-                ) { it.onCheckFailed(ctx, cmd, CheckType.NSFW_CHECK) }
-                return false
-            }
-        } else {
-            if (requiresGuildContext) {
-                handleFailure(
-                    CommandFailure.CheckFailure(ctx, cmd, CheckType.GUILD_CHECK)
-                ) { it.onCheckFailed(ctx, cmd, CheckType.GUILD_CHECK) }
-                return false
-            }
-        }
-
-        if (!eventListeners.all { it.onCommandPreInvoke(ctx, cmd) }) {
-            return false
-        }
-
-        if (!cmd.cog.localCheck(ctx, cmd)) {
-            handleFailure(
-                CommandFailure.CheckFailure(ctx, cmd, CheckType.LOCAL_CHECK)
-            ) { it.onCheckFailed(ctx, cmd, CheckType.LOCAL_CHECK) }
-            return false
-        }
-
-        return true
+        return eventListeners.all { it.onCommandPreInvoke(ctx, cmd) }
     }
 
     private fun createCompletionCallback(

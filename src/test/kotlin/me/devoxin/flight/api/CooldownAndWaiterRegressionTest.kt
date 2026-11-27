@@ -2,6 +2,9 @@ package me.devoxin.flight.api
 
 import me.devoxin.flight.api.annotations.Command
 import me.devoxin.flight.api.annotations.Cooldown
+import me.devoxin.flight.api.annotations.UserCommand
+import me.devoxin.flight.api.context.UserCommandContext
+import me.devoxin.flight.internal.events.EventWaiter
 import me.devoxin.flight.api.command.Cog
 import me.devoxin.flight.api.context.Context
 import me.devoxin.flight.api.context.MessageContext
@@ -32,6 +35,7 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertSame
+import kotlin.test.assertTrue
 
 class CooldownAndWaiterRegressionTest {
     @Test
@@ -128,6 +132,74 @@ class CooldownAndWaiterRegressionTest {
     }
 
     @Test
+    fun `cancellation and external completion remove waiters and their timeout tasks`() {
+        val waiter = EventWaiter()
+        try {
+            val cancelled = waiter.waitFor(WaiterParentEvent::class.java, { error("cancelled predicate") }, 60_000)
+            val completed = waiter.waitFor(WaiterParentEvent::class.java, { error("completed predicate") }, 60_000)
+            assertEquals(2, waiter.pendingCount)
+            assertEquals(2, waiter.scheduledCount)
+            cancelled.cancel(false)
+            completed.complete(WaiterParentEvent())
+            assertEquals(0, waiter.pendingCount)
+            assertEquals(0, waiter.scheduledCount)
+            waiter.dispatch(WaiterChildEvent())
+        } finally {
+            waiter.shutdown()
+        }
+    }
+
+    @Test
+    fun `a throwing predicate fails only its own waiter`() {
+        val client = newClient()
+        try {
+            val error = IllegalStateException("predicate")
+            val broken = client.waitFor<WaiterParentEvent>({ throw error }, 60_000)
+            val healthy = client.waitFor<WaiterParentEvent>({ true }, 0)
+            val event = WaiterChildEvent()
+            client.onEvent(event)
+            assertSame(error, assertFailsWith<ExecutionException> { broken.get(1, TimeUnit.SECONDS) }.cause)
+            assertSame(event, healthy.get(1, TimeUnit.SECONDS))
+        } finally {
+            client.shutdown()
+        }
+    }
+
+    @Test
+    fun `shutdown resolves pending waiters and rejects new waiters`() {
+        val waiter = EventWaiter()
+        val indefinite = waiter.waitFor(WaiterParentEvent::class.java, { false }, 0)
+        val timed = waiter.waitFor(WaiterParentEvent::class.java, { false }, 60_000)
+        waiter.shutdown()
+        assertTrue(indefinite.isCompletedExceptionally)
+        assertTrue(timed.isCompletedExceptionally)
+        assertEquals(0, waiter.pendingCount)
+        assertEquals(0, waiter.scheduledCount)
+        assertTrue(waiter.waitFor(WaiterParentEvent::class.java, { true }, 100).isCompletedExceptionally)
+        waiter.shutdown()
+    }
+
+    @Test
+    fun `different command types with the same name have separate cooldowns`() {
+        val client = newClient()
+        try {
+            client.commands.register(CooldownIdentityCog())
+            val prefix = client.commands.findMessageCommand("shared")!!
+            val slash = client.commands.findSlashCommand("shared")!!
+            val user = client.commands.findUserCommand("shared")!!
+            val provider = client.cooldownProvider
+            assertTrue(provider.tryAcquire(1L, BucketType.USER, 60_000, prefix))
+            assertFalse(provider.tryAcquire(1L, BucketType.USER, 60_000, slash))
+            assertTrue(provider.tryAcquire(1L, BucketType.USER, 60_000, user))
+            provider.clearCooldowns(prefix)
+            assertFalse(provider.isOnCooldown(1L, BucketType.USER, slash))
+            assertTrue(provider.isOnCooldown(1L, BucketType.USER, user))
+        } finally {
+            client.shutdown()
+        }
+    }
+
+    @Test
     fun `an unmatched superclass waiter times out`() {
         val client = newClient()
         try {
@@ -139,6 +211,14 @@ class CooldownAndWaiterRegressionTest {
             client.shutdown()
         }
     }
+}
+
+class CooldownIdentityCog : Cog {
+    @Command(description = "Shared command")
+    fun shared(ctx: Context) = Unit
+
+    @UserCommand(name = "shared")
+    fun user(ctx: UserCommandContext, target: User) = Unit
 }
 
 class ConcurrentCooldownCog : Cog {

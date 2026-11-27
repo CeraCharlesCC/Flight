@@ -1,7 +1,6 @@
 package me.devoxin.flight.api
 
 import me.devoxin.flight.api.context.MessageContext
-import me.devoxin.flight.internal.arguments.ArgParser
 import me.devoxin.flight.internal.parsers.EmojiParser
 import net.dv8tion.jda.api.JDA
 import net.dv8tion.jda.api.entities.Message
@@ -16,7 +15,6 @@ import net.dv8tion.jda.api.entities.emoji.UnicodeEmoji
 import net.dv8tion.jda.api.events.message.MessageReceivedEvent
 import java.lang.reflect.Method
 import java.lang.reflect.Proxy
-import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -25,20 +23,20 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class DefaultParserCoverageTest {
-    @AfterTest
-    fun clearParsers() {
-        ArgParser.parsers.clear()
-    }
-
     @Test
     fun `default parser registration uses JDA emoji types`() {
-        CommandClient.builder()
+        val client = CommandClient.builder()
+            .configureDefaultHelpCommand { enabled = false }
             .registerDefaultParsers()
-
-        assertEmojiParserRegistered<Emoji>(Emoji::class.java)
-        assertEmojiParserRegistered<EmojiUnion>(EmojiUnion::class.java)
-        assertEmojiParserRegistered<UnicodeEmoji>(UnicodeEmoji::class.java)
-        assertEmojiParserRegistered<CustomEmoji>(CustomEmoji::class.java)
+            .build()
+        try {
+            assertEmojiParserRegistered(client, Emoji::class.java)
+            assertEmojiParserRegistered(client, EmojiUnion::class.java)
+            assertEmojiParserRegistered(client, UnicodeEmoji::class.java)
+            assertEmojiParserRegistered(client, CustomEmoji::class.java)
+        } finally {
+            client.shutdown()
+        }
     }
 
     @Test
@@ -81,8 +79,8 @@ class DefaultParserCoverageTest {
         assertEquals("🚀", parser.parse(ctx, "U+1F680")?.formatted)
     }
 
-    private fun <T : Any> assertEmojiParserRegistered(type: Class<T>) {
-        val parser = ArgParser.parsers[type]
+    private fun <T : Any> assertEmojiParserRegistered(client: CommandClient, type: Class<T>) {
+        val parser = client.parsers[type]
         assertNotNull(parser, "Expected a parser to be registered for ${type.name}")
         assertTrue(parser is EmojiParser<*>, "Expected ${type.name} to be backed by EmojiParser, got ${parser::class.java.name}")
     }

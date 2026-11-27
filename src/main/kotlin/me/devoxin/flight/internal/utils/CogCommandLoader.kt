@@ -28,6 +28,7 @@ internal class CogCommandLoader(
     private val jar: Jar? = null
 ) {
     fun loadCommands(cog: Cog): List<CommandFunction> {
+        check(jar?.isClosed != true) { "Command JAR is already closed." }
         val commandDefinitions = getCommands(cog).map { loadCommandDefinition(it, cog) }
         val subcommandCandidates = getSubCommandCandidates(cog)
         val subcommandsByOwner = linkedMapOf<String, MutableList<SubCommandFunction>>()

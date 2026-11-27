@@ -9,6 +9,7 @@ import me.devoxin.flight.api.command.Cog
 import me.devoxin.flight.api.context.MessageContext
 import me.devoxin.flight.api.exceptions.BadArgument
 import me.devoxin.flight.internal.arguments.ArgParser
+import me.devoxin.flight.internal.parsers.Parser
 import net.dv8tion.jda.api.JDA
 import net.dv8tion.jda.api.entities.Message
 import net.dv8tion.jda.api.entities.User
@@ -16,7 +17,6 @@ import net.dv8tion.jda.api.entities.channel.ChannelType
 import net.dv8tion.jda.api.entities.channel.unions.MessageChannelUnion
 import net.dv8tion.jda.api.events.message.MessageReceivedEvent
 import java.lang.reflect.Proxy
-import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
@@ -24,9 +24,6 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 
 class ArgumentChoiceRegressionTest {
-    @AfterTest
-    fun clearParsers() = ArgParser.parsers.clear()
-
     @Test
     fun `numeric choices bind to the declared types and invoke handlers`() = withCommands { client, cog ->
         for ((name, choice, expected) in listOf(
@@ -73,14 +70,44 @@ class ArgumentChoiceRegressionTest {
     }
 
     @Test
-    fun `normal parser failures retain their causes`() = withCommands { client, _ ->
+    fun `normal parser failures retain their causes`() {
         val failure = IllegalArgumentException("custom parser failure")
-        ArgParser.parsers[Int::class.javaObjectType] = object : me.devoxin.flight.internal.parsers.Parser<Int> {
+        val parser = object : Parser<Int> {
             override fun parse(ctx: MessageContext, param: String): Int = throw failure
         }
-        val error = assertFailsWith<BadArgument> { parseChoice(client, "plain_int", "one") }
-        assertIs<IllegalArgumentException>(error.cause)
-        assertEquals(failure, error.cause)
+        withCommands(configure = { addCustomParser(Int::class.javaObjectType, parser) }) { client, _ ->
+            val error = assertFailsWith<BadArgument> { parseChoice(client, "plain_int", "one") }
+            assertIs<IllegalArgumentException>(error.cause)
+            assertEquals(failure, error.cause)
+        }
+    }
+
+    @Test
+    fun `parser registration is isolated between builders and snapshotted on each build`() {
+        fun parser(value: Int) = object : Parser<Int> {
+            override fun parse(ctx: MessageContext, param: String): Int = value
+        }
+        val builder = CommandClient.builder()
+            .configureDefaultHelpCommand { enabled = false }
+            .registerDefaultParsers()
+            .register(NumericChoiceRegressionCog())
+            .addCustomParser(Int::class.javaObjectType, parser(1))
+        val first = builder.build()
+        val second = builder.addCustomParser(Int::class.javaObjectType, parser(2)).build()
+        val independent = CommandClient.builder()
+            .configureDefaultHelpCommand { enabled = false }
+            .registerDefaultParsers()
+            .register(NumericChoiceRegressionCog())
+            .build()
+        try {
+            assertEquals(1, parseChoice(first, "plain_int", "42"))
+            assertEquals(2, parseChoice(second, "plain_int", "42"))
+            assertEquals(42, parseChoice(independent, "plain_int", "42"))
+        } finally {
+            first.shutdown()
+            second.shutdown()
+            independent.shutdown()
+        }
     }
 
     private fun parseChoice(client: CommandClient, name: String, choice: String): Any? {
@@ -88,12 +115,16 @@ class ArgumentChoiceRegressionTest {
         return ArgParser.parseArguments(command, choiceContext(client, command), listOf(choice), ' ').values.single()
     }
 
-    private fun withCommands(block: (CommandClient, NumericChoiceRegressionCog) -> Unit) {
+    private fun withCommands(
+        configure: CommandClientBuilder.() -> Unit = {},
+        block: (CommandClient, NumericChoiceRegressionCog) -> Unit
+    ) {
         val cog = NumericChoiceRegressionCog()
         val client = CommandClient.builder()
             .configureDefaultHelpCommand { enabled = false }
             .registerDefaultParsers()
             .register(cog)
+            .apply(configure)
             .build()
         try {
             block(client, cog)

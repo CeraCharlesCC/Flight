@@ -135,15 +135,7 @@ class Argument(
                 "Cannot process autocomplete event as $name does not have a registered handler!"
             )
 
-        try {
-            handler.completeUnchecked(cog, event)
-        } catch (throwable: Throwable) {
-            throw unwrapInvocationFailure(throwable)
-        }
-    }
-
-    fun unwrapInvocationFailure(throwable: Throwable): Throwable {
-        return throwable.cause ?: throwable
+        handler.completeUnchecked(cog, event)
     }
 
     companion object {

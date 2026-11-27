@@ -3,7 +3,6 @@ package me.devoxin.flight.api
 import me.devoxin.flight.api.annotations.Command
 import me.devoxin.flight.api.command.Cog
 import me.devoxin.flight.api.context.MessageContext
-import me.devoxin.flight.internal.arguments.ArgParser
 import me.devoxin.flight.internal.parsers.Parser
 import net.dv8tion.jda.api.JDA
 import net.dv8tion.jda.api.entities.Guild
@@ -38,19 +37,14 @@ import net.dv8tion.jda.api.entities.channel.unions.MessageChannelUnion
 import net.dv8tion.jda.api.events.message.MessageReceivedEvent
 import java.lang.reflect.Method
 import java.lang.reflect.Proxy
-import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNotSame
+import kotlin.test.assertNull
 import kotlin.test.assertSame
 
 class ModernDefaultParserCoverageTest {
-    @AfterTest
-    fun clearParsers() {
-        ArgParser.parsers.clear()
-    }
-
     @Test
     fun `default mentionable parser prefers member then user then role and still supports role mention lookup`() {
         val member = mentionableProxy<Member>(111111111111111111L, "shared")
@@ -64,11 +58,43 @@ class ModernDefaultParserCoverageTest {
             threadChannels = emptyList()
         )
 
-        CommandClient.builder().registerDefaultParsers()
 
-        val parser = parserFor<IMentionable>(IMentionable::class.java)
+        val parser = parserFor<IMentionable>(ctx.commandClient, IMentionable::class.java)
         assertSame(member, parser.parse(ctx, "shared"))
         assertSame(role, parser.parse(ctx, "<@&333333333333333333>"))
+    }
+
+    @Test
+    fun `user and member lookup requires exact tags and rejects ambiguous usernames`() {
+        val wrong = userProxy(111111111111111111L, "shared", "1111")
+        val exact = userProxy(222222222222222222L, "shared", "2222")
+        val modern = userProxy(333333333333333333L, "modern", "0000")
+        val wrongMember = memberProxy(wrong)
+        val exactMember = memberProxy(exact)
+        val modernMember = memberProxy(modern)
+        val ctx = parserContext(
+            users = listOf(wrong, exact, modern),
+            members = listOf(wrongMember, exactMember, modernMember),
+            roles = emptyList(),
+            channels = emptyList(),
+            threadChannels = emptyList()
+        )
+        try {
+            val userParser = parserFor(ctx.commandClient, User::class.java)
+            val memberParser = parserFor(ctx.commandClient, Member::class.java)
+            assertSame(exact, userParser.parse(ctx, "shared#2222"))
+            assertSame(exactMember, memberParser.parse(ctx, "shared#2222"))
+            assertNull(userParser.parse(ctx, "shared#3333"))
+            assertNull(memberParser.parse(ctx, "shared#3333"))
+            assertNull(userParser.parse(ctx, "shared"))
+            assertNull(memberParser.parse(ctx, "shared"))
+            assertSame(modern, userParser.parse(ctx, "modern"))
+            assertSame(modernMember, memberParser.parse(ctx, "modern"))
+            assertSame(exact, userParser.parse(ctx, exact.id))
+            assertSame(exactMember, memberParser.parse(ctx, exact.asMention))
+        } finally {
+            ctx.commandClient.shutdown()
+        }
     }
 
     @Test
@@ -111,56 +137,55 @@ class ModernDefaultParserCoverageTest {
             threadChannels = listOf(thread)
         )
 
-        CommandClient.builder().registerDefaultParsers()
 
-        assertSame(news as Any, parserFor<NewsChannel>(NewsChannel::class.java).parse(ctx, "announcements") as Any?)
-        assertSame(stage as Any, parserFor<StageChannel>(StageChannel::class.java).parse(ctx, "townhall") as Any?)
-        assertSame(thread as Any, parserFor<ThreadChannel>(ThreadChannel::class.java).parse(ctx, "incident-thread") as Any?)
-        assertSame(forum as Any, parserFor<ForumChannel>(ForumChannel::class.java).parse(ctx, "crew-forum") as Any?)
-        assertSame(media as Any, parserFor<MediaChannel>(MediaChannel::class.java).parse(ctx, "media-hub") as Any?)
-        assertSame(category as Any, parserFor<Category>(Category::class.java).parse(ctx, "ops") as Any?)
-        val guildMessageUnion = parserFor<GuildMessageChannelUnion>(GuildMessageChannelUnion::class.java)
+        assertSame(news as Any, parserFor<NewsChannel>(ctx.commandClient, NewsChannel::class.java).parse(ctx, "announcements") as Any?)
+        assertSame(stage as Any, parserFor<StageChannel>(ctx.commandClient, StageChannel::class.java).parse(ctx, "townhall") as Any?)
+        assertSame(thread as Any, parserFor<ThreadChannel>(ctx.commandClient, ThreadChannel::class.java).parse(ctx, "incident-thread") as Any?)
+        assertSame(forum as Any, parserFor<ForumChannel>(ctx.commandClient, ForumChannel::class.java).parse(ctx, "crew-forum") as Any?)
+        assertSame(media as Any, parserFor<MediaChannel>(ctx.commandClient, MediaChannel::class.java).parse(ctx, "media-hub") as Any?)
+        assertSame(category as Any, parserFor<Category>(ctx.commandClient, Category::class.java).parse(ctx, "ops") as Any?)
+        val guildMessageUnion = parserFor<GuildMessageChannelUnion>(ctx.commandClient, GuildMessageChannelUnion::class.java)
             .parse(ctx, "incident-thread")
         assertNotNull(guildMessageUnion)
         assertNotSame(thread as Any, guildMessageUnion as Any)
         assertEquals(thread.idLong, guildMessageUnion.idLong)
         assertSame(thread as Any, guildMessageUnion.asThreadChannel() as Any)
 
-        val audioUnion = parserFor<AudioChannelUnion>(AudioChannelUnion::class.java).parse(ctx, "townhall")
+        val audioUnion = parserFor<AudioChannelUnion>(ctx.commandClient, AudioChannelUnion::class.java).parse(ctx, "townhall")
         assertNotNull(audioUnion)
         assertNotSame(stage as Any, audioUnion as Any)
         assertEquals(stage.idLong, audioUnion.idLong)
         assertSame(stage as Any, audioUnion.asStageChannel() as Any)
         assertSame(stage as Any, audioUnion.asGuildMessageChannel() as Any)
 
-        val threadContainerUnion = parserFor<IThreadContainerUnion>(IThreadContainerUnion::class.java)
+        val threadContainerUnion = parserFor<IThreadContainerUnion>(ctx.commandClient, IThreadContainerUnion::class.java)
             .parse(ctx, "crew-forum")
         assertNotNull(threadContainerUnion)
         assertNotSame(forum as Any, threadContainerUnion as Any)
         assertEquals(forum.idLong, threadContainerUnion.idLong)
         assertSame(forum as Any, threadContainerUnion.asForumChannel() as Any)
 
-        val permissionContainerUnion = parserFor<IPermissionContainerUnion>(IPermissionContainerUnion::class.java)
+        val permissionContainerUnion = parserFor<IPermissionContainerUnion>(ctx.commandClient, IPermissionContainerUnion::class.java)
             .parse(ctx, "ops")
         assertNotNull(permissionContainerUnion)
         assertNotSame(category as Any, permissionContainerUnion as Any)
         assertEquals(category.idLong, permissionContainerUnion.idLong)
         assertSame(category as Any, permissionContainerUnion.asCategory() as Any)
 
-        val guildChannelUnion = parserFor<GuildChannelUnion>(GuildChannelUnion::class.java).parse(ctx, "media-hub")
+        val guildChannelUnion = parserFor<GuildChannelUnion>(ctx.commandClient, GuildChannelUnion::class.java).parse(ctx, "media-hub")
         assertNotNull(guildChannelUnion)
         assertNotSame(media as Any, guildChannelUnion as Any)
         assertEquals(media.idLong, guildChannelUnion.idLong)
         assertSame(media as Any, guildChannelUnion.asMediaChannel() as Any)
 
-        assertSame(news as Any, parserFor<StandardGuildMessageChannel>(StandardGuildMessageChannel::class.java).parse(ctx, "announcements") as Any?)
-        assertSame(forum as Any, parserFor<StandardGuildChannel>(StandardGuildChannel::class.java).parse(ctx, "crew-forum") as Any?)
+        assertSame(news as Any, parserFor<StandardGuildMessageChannel>(ctx.commandClient, StandardGuildMessageChannel::class.java).parse(ctx, "announcements") as Any?)
+        assertSame(forum as Any, parserFor<StandardGuildChannel>(ctx.commandClient, StandardGuildChannel::class.java).parse(ctx, "crew-forum") as Any?)
     }
 }
 
 @Suppress("UNCHECKED_CAST")
-private fun <T : Any> parserFor(type: Class<T>): Parser<T> {
-    return ArgParser.parsers[type] as Parser<T>
+private fun <T : Any> parserFor(client: CommandClient, type: Class<T>): Parser<T> {
+    return client.parsers[type] as Parser<T>
 }
 
 private fun parserContext(
@@ -173,6 +198,7 @@ private fun parserContext(
     val client = CommandClient.builder()
         .setPrefixes("!")
         .configureDefaultHelpCommand { enabled = false }
+        .registerDefaultParsers()
         .build()
     client.commands.register(ParserCoverageCog())
     val invoked = client.commands.findMessageCommand("parse")!!
@@ -267,15 +293,28 @@ private fun emptyMentions(jda: JDA): Mentions {
     }
 }
 
-private fun userProxy(id: Long, name: String): User {
+private fun userProxy(id: Long, name: String, discriminator: String = "0000"): User {
     return proxyWithArgs(IMentionable::class.java) { method, _ ->
         when (method.name) {
             "getIdLong" -> id
             "getId" -> id.toString()
             "getName" -> name
+            "getDiscriminator" -> discriminator
+            "getAsTag" -> if (discriminator == "0000") name else "$name#$discriminator"
             "getAsMention" -> "<@$id>"
             else -> defaultValue(method.returnType)
         }
+    }
+}
+
+private fun memberProxy(user: User): Member = proxyWithArgs(IMentionable::class.java) { method, _ ->
+    when (method.name) {
+        "getIdLong" -> user.idLong
+        "getId" -> user.id
+        "getName", "getEffectiveName" -> user.name
+        "getAsMention" -> user.asMention
+        "getUser" -> user
+        else -> defaultValue(method.returnType)
     }
 }
 

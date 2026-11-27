@@ -36,7 +36,7 @@ class StandardCommandErrorHandlerConfig {
     var checkFailureMessage: (CommandFailure.CheckFailure) -> String? = { failure ->
         when (failure.checkType) {
             CheckType.EXECUTION_CONTEXT -> "That command can't be used from this context."
-            CheckType.LOCAL_CHECK -> "That command can't be used right now."
+            CheckType.LOCAL_CHECK, CheckType.ACCESS_CHECK -> "That command can't be used right now."
             CheckType.GUILD_CHECK -> "That command can only be used in a server."
             CheckType.GUILD_ID_CHECK -> "That command can't be used in this server."
             CheckType.NSFW_CHECK -> "That command can only be used in NSFW channels."

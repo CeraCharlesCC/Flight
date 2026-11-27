@@ -4,7 +4,6 @@ import me.devoxin.flight.api.context.MessageContext
 import me.devoxin.flight.api.exceptions.BadArgument
 import me.devoxin.flight.api.exceptions.ParserNotRegistered
 import me.devoxin.flight.internal.entities.Executable
-import me.devoxin.flight.internal.parsers.Parser
 import me.devoxin.flight.internal.utils.EnumUtils
 import me.devoxin.flight.internal.utils.TextUtils
 import me.devoxin.flight.internal.utils.Tuple
@@ -130,7 +129,7 @@ class ArgParser(
         }
 
         val parser =
-            parsers[arg.type]
+            ctx.commandClient.parsers[arg.type]
                 ?: throw ParserNotRegistered("No parsers registered for `${arg.type}`")
 
         val (argument, original) = getNextArgument(arg.greedy)
@@ -335,8 +334,6 @@ class ArgParser(
     }
 
     companion object {
-        val parsers = hashMapOf<Class<*>, Parser<*>>()
-
         fun parseArguments(
             cmd: Executable,
             ctx: MessageContext,

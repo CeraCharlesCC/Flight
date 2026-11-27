@@ -5,6 +5,7 @@ import me.devoxin.flight.api.command.Cog
 import me.devoxin.flight.api.context.Context
 import me.devoxin.flight.internal.arguments.Argument
 import net.dv8tion.jda.api.interactions.commands.OptionMapping
+import java.lang.reflect.InvocationTargetException
 import kotlin.reflect.KFunction
 import kotlin.reflect.KParameter
 import kotlin.reflect.full.callSuspendBy
@@ -59,20 +60,16 @@ abstract class Executable(
     fun invokeBlocking(args: Map<KParameter, Any?>) {
         try {
             method.callBy(args)
-        } catch (throwable: Throwable) {
-            throw unwrapInvocationFailure(throwable)
+        } catch (throwable: InvocationTargetException) {
+            throw throwable.targetException ?: throwable
         }
     }
 
     suspend fun invokeSuspend(args: Map<KParameter, Any?>) {
         try {
             method.callSuspendBy(args)
-        } catch (throwable: Throwable) {
-            throw unwrapInvocationFailure(throwable)
+        } catch (throwable: InvocationTargetException) {
+            throw throwable.targetException ?: throwable
         }
-    }
-
-    fun unwrapInvocationFailure(throwable: Throwable): Throwable {
-        return throwable.cause ?: throwable
     }
 }

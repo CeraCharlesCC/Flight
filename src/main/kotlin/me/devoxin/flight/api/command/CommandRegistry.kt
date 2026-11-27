@@ -4,7 +4,7 @@ import me.devoxin.flight.api.CommandFunction
 import me.devoxin.flight.api.localization.CommandLocalizationProvider
 import me.devoxin.flight.api.sync.CommandSyncScope
 import me.devoxin.flight.api.util.ObjectStorage
-import me.devoxin.flight.internal.arguments.ArgParser
+import me.devoxin.flight.internal.parsers.Parser
 import me.devoxin.flight.internal.entities.Jar
 import me.devoxin.flight.internal.sync.CommandDataFactory
 import me.devoxin.flight.internal.sync.CommandTargetBucketer
@@ -16,21 +16,34 @@ import org.slf4j.LoggerFactory
 import java.util.Collections
 import java.util.IdentityHashMap
 
-class CommandRegistry {
+/**
+ * Thread-safe command registry. Each lookup observes a complete immutable snapshot; mutations
+ * (including batch registration and lifecycle callbacks) are serialized.
+ *
+ * Unloading removes commands from future lookups immediately. It does not cancel or wait for
+ * commands that were already looked up, including autocomplete. Cog cleanup and JAR closure
+ * happen synchronously, so callers must quiesce dispatch before unloading when in-flight work
+ * needs cog resources or lazy class/resource loading from the JAR.
+ * Lifecycle callbacks may read the registry, but must not attempt registry mutations or wait
+ * for another thread to mutate the registry.
+ */
+class CommandRegistry(parsers: Map<Class<*>, Parser<*>> = emptyMap()) {
+    private val parsers = HashMap(parsers)
+
     val objectStorage = ObjectStorage()
 
     private val cogCommandLoader = CogCommandLoader()
+    private val mutationLock = Any()
+    private var mutating = false
 
-    private val registeredCommands = mutableListOf<CommandFunction>()
-    private val commandsByName = linkedMapOf<String, MutableList<CommandFunction>>()
-    private val messageTriggers = linkedMapOf<String, CommandFunction>()
-    private val applicationCommands = linkedMapOf<ApplicationCommandKey, CommandFunction>()
+    @Volatile
+    private var snapshot = RegistrySnapshot(emptyList(), emptyMap(), emptyMap(), emptyMap())
 
     val values: List<CommandFunction>
-        get() = registeredCommands.toList()
+        get() = snapshot.commands
 
     val size: Int
-        get() = registeredCommands.size
+        get() = snapshot.commands.size
 
     operator fun get(name: String): CommandFunction? {
         return findCommandByName(name)
@@ -58,7 +71,7 @@ class CommandRegistry {
     fun toDiscordCommandTargets(
         localizationProvider: CommandLocalizationProvider? = null
     ): List<DiscordCommandTarget> {
-        return CommandTargetBucketer.bucket(registeredCommands).mapNotNull { bucket ->
+        return CommandTargetBucketer.bucket(snapshot.commands).mapNotNull { bucket ->
             val payload = bucket.commands.asSequence()
                 .filter(CommandFunction::isApplicationCommand)
                 .map { toCommandData(it, localizationProvider) }
@@ -76,17 +89,12 @@ class CommandRegistry {
         return CommandDataFactory.createCommandData(command, localizationProvider)
     }
 
-    fun clear() {
-        val cogs = registeredCommands.map(CommandFunction::cog)
-        registeredCommands.clear()
-        commandsByName.clear()
-        messageTriggers.clear()
-        applicationCommands.clear()
-        doUnload(cogs)
+    fun clear() = mutate {
+        removeCommands { true }
     }
 
     fun findCommandByName(name: String): CommandFunction? {
-        val matches = commandsByName[name.lowercase()].orEmpty()
+        val matches = snapshot.commandsByName[name.lowercase()].orEmpty()
         return matches.firstOrNull(CommandFunction::isPrefixCapable)
             ?: matches.firstOrNull { it.isSlashCapable }
             ?: matches.firstOrNull()
@@ -94,15 +102,15 @@ class CommandRegistry {
 
     fun findCommandByAlias(alias: String): CommandFunction? {
         val normalized = alias.lowercase()
-        return messageTriggers[normalized]?.takeIf { normalized in it.properties.aliases }
+        return snapshot.messageTriggers[normalized]?.takeIf { normalized in it.properties.aliases }
     }
 
     fun findMessageCommand(trigger: String): CommandFunction? {
-        return messageTriggers[trigger.lowercase()]
+        return snapshot.messageTriggers[trigger.lowercase()]
     }
 
     fun findApplicationCommand(name: String, type: JdaCommand.Type): CommandFunction? {
-        return applicationCommands[ApplicationCommandKey.of(name, type)]
+        return snapshot.applicationCommands[ApplicationCommandKey.of(name, type)]
     }
 
     fun findSlashCommand(name: String): CommandFunction? {
@@ -118,98 +126,90 @@ class CommandRegistry {
     }
 
     fun findCogByName(name: String): Cog? {
-        return registeredCommands.firstOrNull { it.cog.name() == name || it.cog::class.simpleName == name }?.cog
+        return snapshot.commands.firstOrNull { it.cog.name() == name || it.cog::class.simpleName == name }?.cog
     }
 
     fun findCommandsByCog(cog: Cog): List<CommandFunction> {
-        return registeredCommands.filter { it.cog === cog }
+        return snapshot.commands.filter { it.cog === cog }
     }
 
-    fun unload(commandFunction: CommandFunction) {
-        registeredCommands.remove(commandFunction)
-        rebuildIndexes()
-        doUnload(commandFunction.cog)
+    fun unload(commandFunction: CommandFunction) = mutate {
+        removeCommands { it === commandFunction }
     }
 
-    fun unload(cog: Cog) {
-        val commands = registeredCommands.filter { it.cog === cog }
-        registeredCommands.removeAll(commands)
-        rebuildIndexes()
-
-        commands.map(CommandFunction::cog).let(::doUnload)
-
-        val jar = commands.firstOrNull { it.jar != null }?.jar
-            ?: return
-
-        val canCloseLoader = registeredCommands.none { it.jar == jar }
-
-        if (canCloseLoader) {
-            jar.close()
-        }
+    fun unload(cog: Cog) = mutate {
+        removeCommands { it.cog === cog }
     }
 
-    fun unload(jar: Jar) {
-        val commands = registeredCommands.filter { it.jar == jar }
-        registeredCommands.removeAll(commands)
-        rebuildIndexes()
-
-        commands.map(CommandFunction::cog).let(::doUnload)
-
-        jar.close()
+    fun unload(jar: Jar) = mutate {
+        removeCommands { it.jar === jar }
     }
 
-    fun register(packageName: String) {
-        val indexer = Indexer(packageName)
-
-        for (cog in indexer.getCogs(objectStorage)) {
-            register(cog, indexer)
-        }
+    fun register(packageName: String) = mutate {
+        registerDiscovered(Indexer(packageName))
     }
 
-    fun register(jarPath: String, packageName: String) {
-        val indexer = Indexer(packageName, jarPath)
-
-        for (cog in indexer.getCogs(objectStorage)) {
-            register(cog, indexer)
-        }
+    fun register(jarPath: String, packageName: String) = mutate {
+        registerDiscovered(Indexer(packageName, jarPath))
     }
 
     fun register(vararg cogs: Cog) {
         registerAll(cogs.asList())
     }
 
-    fun registerAll(cogs: Iterable<Cog>) {
-        for (cog in cogs) {
-            register(cog)
-        }
+    fun registerAll(cogs: Iterable<Cog>) = mutate {
+        registerAtomically(cogs, cogCommandLoader)
     }
 
-    fun register(cog: Cog, indexer: Indexer? = null) {
+    fun register(cog: Cog) = registerAll(listOf(cog))
+
+    internal fun register(cog: Cog, indexer: Indexer) = mutate {
         try {
-            val commands = indexer?.loadCommands(cog) ?: cogCommandLoader.loadCommands(cog)
-            registerAtomically(commands)
-        } catch (t: Throwable) {
-            throw wrapCogRegistrationFailure(cog, t)
+            registerAtomically(listOf(cog), indexer.commandLoader)
+        } finally {
+            indexer.jar?.let(::closeIfUnused)
         }
     }
 
-    private fun registerAtomically(commands: List<CommandFunction>) {
-        validateRegistration(commands)
-
-        for (command in commands) {
-            registeredCommands += command
-            index(command)
+    private fun registerDiscovered(indexer: Indexer) {
+        var cogs = emptyList<Cog>()
+        try {
+            cogs = indexer.getCogs(objectStorage)
+            registerAtomically(cogs, indexer.commandLoader)
+        } finally {
+            // Discovered instances are registry-owned; dispose any that did not get registered.
+            try {
+                cogs.filter { cog -> snapshot.commands.none { it.cog === cog } }.forEach(::doUnload)
+            } finally {
+                indexer.jar?.let(::closeIfUnused)
+            }
         }
     }
 
-    private fun validateRegistration(commands: Iterable<CommandFunction>) {
-        val stagedMessageTriggers = LinkedHashMap(messageTriggers)
-        val stagedApplicationCommands = LinkedHashMap(applicationCommands)
+    private fun registerAtomically(cogs: Iterable<Cog>, loader: CogCommandLoader) {
+        val current = snapshot
+        val stagedCommands = current.commands.toMutableList()
+        val stagedMessageTriggers = LinkedHashMap(current.messageTriggers)
+        val stagedApplicationCommands = LinkedHashMap(current.applicationCommands)
 
-        for (command in commands) {
-            validateRegistration(command, stagedMessageTriggers, stagedApplicationCommands)
-            stageIndexes(command, stagedMessageTriggers, stagedApplicationCommands)
+        for (cog in cogs) {
+            try {
+                for (command in loader.loadCommands(cog)) {
+                    validateRegistration(command, stagedMessageTriggers, stagedApplicationCommands)
+                    stageIndexes(command, stagedMessageTriggers, stagedApplicationCommands)
+                    stagedCommands += command
+                }
+            } catch (t: Throwable) {
+                throw wrapCogRegistrationFailure(cog, t)
+            }
         }
+
+        snapshot = RegistrySnapshot(
+            Collections.unmodifiableList(stagedCommands),
+            stagedCommands.groupBy(CommandFunction::normalizedName),
+            stagedMessageTriggers,
+            stagedApplicationCommands
+        )
     }
 
     private fun validateRegistration(
@@ -220,7 +220,7 @@ class CommandRegistry {
         if (command.isPrefixCapable) {
             for (argument in command.arguments) {
                 if (argument.type == net.dv8tion.jda.api.entities.Invite::class.java &&
-                    argument.type !in ArgParser.parsers
+                    argument.type !in parsers
                 ) {
                     throw IllegalStateException(
                         "Cannot register message command '${command.name}': ${argument.type.name} has no default parser. " +
@@ -297,36 +297,39 @@ class CommandRegistry {
         return "$className ($cog)"
     }
 
-    private fun index(command: CommandFunction) {
-        commandsByName.getOrPut(command.normalizedName) { mutableListOf() } += command
+    private fun removeCommands(predicate: (CommandFunction) -> Boolean) {
+        val (removed, remaining) = snapshot.commands.partition(predicate)
+        if (removed.isEmpty()) return
 
-        if (command.isPrefixCapable) {
-            messageTriggers[command.normalizedName] = command
+        val messageTriggers = linkedMapOf<String, CommandFunction>()
+        val applicationCommands = linkedMapOf<ApplicationCommandKey, CommandFunction>()
+        remaining.forEach { stageIndexes(it, messageTriggers, applicationCommands) }
 
-            for (alias in command.properties.aliases) {
-                messageTriggers[alias] = command
+        // Publish removal before running user callbacks. Lookups never see partial indexes.
+        snapshot = RegistrySnapshot(
+            Collections.unmodifiableList(remaining),
+            remaining.groupBy(CommandFunction::normalizedName),
+            messageTriggers,
+            applicationCommands
+        )
+
+        val unloadedCogs = Collections.newSetFromMap(IdentityHashMap<Cog, Boolean>())
+        for (command in removed) {
+            val cog = command.cog
+            if (unloadedCogs.add(cog) && remaining.none { it.cog === cog }) {
+                doUnload(cog)
             }
         }
 
-        command.applicationCommandType?.let { type ->
-            applicationCommands[ApplicationCommandKey.of(command.name, type)] = command
-        }
+        removed.mapNotNull(CommandFunction::jar).distinct().forEach(::closeIfUnused)
     }
 
-    private fun rebuildIndexes() {
-        commandsByName.clear()
-        messageTriggers.clear()
-        applicationCommands.clear()
-
-        registeredCommands.forEach(::index)
-    }
-
-    private fun doUnload(cogs: Iterable<Cog>) {
-        val unloadedCogs = Collections.newSetFromMap(IdentityHashMap<Cog, Boolean>())
-
-        for (cog in cogs) {
-            if (unloadedCogs.add(cog)) {
-                doUnload(cog)
+    private fun closeIfUnused(jar: Jar) {
+        if (snapshot.commands.none { it.jar === jar }) {
+            try {
+                jar.close()
+            } catch (t: Throwable) {
+                log.error("An error occurred whilst closing command JAR {}", jar.location, t)
             }
         }
     }
@@ -335,9 +338,26 @@ class CommandRegistry {
         try {
             cog.unload()
         } catch (t: Throwable) {
-            log.error("An error occurred whilst unloading cog \"{}\"", cog.name() ?: cog::class.java.simpleName, t)
+            log.error("An error occurred whilst unloading cog {}", cog::class.java.name, t)
         }
     }
+
+    private inline fun <T> mutate(block: () -> T): T = synchronized(mutationLock) {
+        check(!mutating) { "Reentrant command registry mutation is not supported." }
+        mutating = true
+        try {
+            block()
+        } finally {
+            mutating = false
+        }
+    }
+
+    private data class RegistrySnapshot(
+        val commands: List<CommandFunction>,
+        val commandsByName: Map<String, List<CommandFunction>>,
+        val messageTriggers: Map<String, CommandFunction>,
+        val applicationCommands: Map<ApplicationCommandKey, CommandFunction>
+    )
 
     companion object {
         private val log = LoggerFactory.getLogger(CommandRegistry::class.java)

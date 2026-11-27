@@ -38,9 +38,12 @@ import java.lang.reflect.Method
 import java.lang.reflect.Proxy
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CompletionException
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import kotlin.LazyThreadSafetyMode.NONE
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
 
@@ -177,6 +180,118 @@ class InteractionContextResponseTest {
         assertEquals(0, recorder.editOriginalCalls)
         assertEquals("followup reply", recorder.lastFollowupMessage?.content)
         assertEquals(true, recorder.lastFollowupEphemeral)
+    }
+
+    @Test
+    fun `respond waits for in flight defer then edits original only once`() {
+        val recorder = InteractionRecorder()
+        val ctx = slashContext(recorder)
+        val gate = CompletableFuture<Unit>()
+        recorder.nextAcknowledgementGate = gate
+        try {
+            val deferred = ctx.defer(ephemeral = true)
+            val first = ctx.respond("first")
+            val second = ctx.respond("second")
+            assertEquals(1, recorder.acknowledgementSubmissions)
+            assertFalse(first.isDone)
+            assertFalse(second.isDone)
+            gate.complete(Unit)
+            deferred.join()
+            first.join()
+            second.join()
+            assertEquals(1, recorder.deferCalls)
+            assertEquals(0, recorder.replyCalls)
+            assertEquals(1, recorder.editOriginalCalls)
+            assertEquals("first", recorder.lastEditOriginal?.content)
+            assertEquals(1, recorder.followupCalls)
+            assertEquals("second", recorder.lastFollowupMessage?.content)
+        } finally {
+            ctx.commandClient.shutdown()
+        }
+    }
+
+    @Test
+    fun `overlapping initial replies use one acknowledgement and one followup`() {
+        val recorder = InteractionRecorder()
+        val ctx = slashContext(recorder)
+        val gate = CompletableFuture<Unit>()
+        recorder.nextAcknowledgementGate = gate
+        try {
+            val first = ctx.respond("first")
+            val second = ctx.respond("second")
+            assertEquals(1, recorder.acknowledgementSubmissions)
+            assertFalse(second.isDone)
+            gate.complete(Unit)
+            first.join()
+            second.join()
+            assertEquals(1, recorder.replyCalls)
+            assertEquals(0, recorder.editOriginalCalls)
+            assertEquals(1, recorder.followupCalls)
+        } finally {
+            ctx.commandClient.shutdown()
+        }
+    }
+
+    @Test
+    fun `queued response callbacks can observe completion of the preceding response`() {
+        val recorder = InteractionRecorder()
+        val ctx = slashContext(recorder)
+        val gate = CompletableFuture<Unit>()
+        val executor = Executors.newSingleThreadExecutor()
+        recorder.nextAcknowledgementGate = gate
+        try {
+            val first = ctx.respond("first")
+            val second = ctx.respond("second").thenRun { first.get(3, TimeUnit.SECONDS) }
+            executor.submit { gate.complete(Unit) }.get(3, TimeUnit.SECONDS)
+            second.get(3, TimeUnit.SECONDS)
+            assertEquals(1, recorder.replyCalls)
+            assertEquals(1, recorder.followupCalls)
+        } finally {
+            executor.shutdownNow()
+            ctx.commandClient.shutdown()
+        }
+    }
+
+    @Test
+    fun `queued response retries initial acknowledgement after failed defer`() {
+        val recorder = InteractionRecorder()
+        val ctx = slashContext(recorder)
+        val gate = CompletableFuture<Unit>()
+        recorder.nextAcknowledgementGate = gate
+        try {
+            val deferred = ctx.defer()
+            val response = ctx.respond("retry")
+            gate.completeExceptionally(IllegalStateException("defer failed"))
+            assertFailsWith<CompletionException> { deferred.join() }
+            response.join()
+            assertEquals(0, recorder.deferCalls)
+            assertEquals(1, recorder.replyCalls)
+            assertEquals(0, recorder.editOriginalCalls)
+            assertEquals("retry", recorder.lastReplyMessage?.content)
+        } finally {
+            ctx.commandClient.shutdown()
+        }
+    }
+
+    @Test
+    fun `cancelled response future does not let a second acknowledgement race it`() {
+        val recorder = InteractionRecorder()
+        val ctx = slashContext(recorder)
+        val gate = CompletableFuture<Unit>()
+        recorder.nextAcknowledgementGate = gate
+        try {
+            val first = ctx.respond("first")
+            first.cancel(false)
+            val second = ctx.respond("second")
+            assertEquals(1, recorder.acknowledgementSubmissions)
+            assertFalse(second.isDone)
+            gate.complete(Unit)
+            second.join()
+            assertEquals(1, recorder.replyCalls)
+            assertEquals(1, recorder.followupCalls)
+        } finally {
+            ctx.commandClient.shutdown()
+        }
     }
 
     @Test
@@ -350,6 +465,8 @@ private class InteractionRecorder {
     var followupCalls: Int = 0
     var editOriginalCalls: Int = 0
     var modalCalls: Int = 0
+    var acknowledgementSubmissions = 0
+    var nextAcknowledgementGate: CompletableFuture<Unit>? = null
     var nextReplyFailure: Throwable? = null
     var nextDeferFailure: Throwable? = null
     var nextEditOriginalFailure: Throwable? = null
@@ -358,6 +475,11 @@ private class InteractionRecorder {
 
     val hook: InteractionHook by lazy(NONE) {
         interactionHook(this)
+    }
+
+    fun consumeAcknowledgementGate(): CompletableFuture<Unit>? {
+        acknowledgementSubmissions += 1
+        return nextAcknowledgementGate.also { nextAcknowledgementGate = null }
     }
 
     fun consumeNextReplyFailure(): Throwable? = nextReplyFailure.also { nextReplyFailure = null }
@@ -413,7 +535,7 @@ private fun slashEvent(
             "getGuildLocale" -> guildLocale
             "reply" -> {
                 val message = args!![0] as MessageCreateData
-                replyCallbackAction({ recorder.consumeNextReplyFailure() }) { ephemeral ->
+                replyCallbackAction({ recorder.consumeNextReplyFailure() }, recorder::consumeAcknowledgementGate) { ephemeral ->
                     recorder.acknowledged = true
                     recorder.replyCalls += 1
                     recorder.lastReplyMessage = message
@@ -422,7 +544,7 @@ private fun slashEvent(
             }
 
             "deferReply" -> {
-                replyCallbackAction({ recorder.consumeNextDeferFailure() }) { ephemeral ->
+                replyCallbackAction({ recorder.consumeNextDeferFailure() }, recorder::consumeAcknowledgementGate) { ephemeral ->
                     recorder.acknowledged = true
                     recorder.deferCalls += 1
                     recorder.lastDeferredEphemeral = ephemeral
@@ -467,6 +589,7 @@ private fun interactionHook(recorder: InteractionRecorder): InteractionHook {
 
 private fun replyCallbackAction(
     consumeFailure: () -> Throwable?,
+    consumeGate: () -> CompletableFuture<Unit>?,
     onSubmit: (Boolean) -> Unit
 ): ReplyCallbackAction {
     lateinit var action: ReplyCallbackAction
@@ -481,8 +604,11 @@ private fun replyCallbackAction(
 
             "submit" -> {
                 consumeFailure()?.let { return@proxyWithArgs CompletableFuture.failedFuture<InteractionHook>(it) }
-                onSubmit(ephemeral)
-                CompletableFuture.completedFuture(proxy<InteractionHook>())
+                val gate = consumeGate() ?: CompletableFuture.completedFuture(Unit)
+                gate.thenApply {
+                    onSubmit(ephemeral)
+                    proxy<InteractionHook>()
+                }
             }
 
             else -> defaultValue(method.returnType)

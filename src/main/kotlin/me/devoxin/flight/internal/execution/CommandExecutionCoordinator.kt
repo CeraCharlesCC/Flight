@@ -62,9 +62,11 @@ internal class CommandExecutionCoordinator(
             if (executable.isSuspendHandler) {
                 executable.invokeSuspend(boundArgs)
             } else {
+                // Return the failure as a value across the dispatcher boundary so coroutine
+                // stack-trace recovery does not replace the handler's original exception.
                 runInterruptible(options.dispatcher) {
-                    executable.invokeBlocking(boundArgs)
-                }
+                    runCatching { executable.invokeBlocking(boundArgs) }
+                }.getOrThrow()
             }
         }
     }
@@ -95,8 +97,8 @@ internal class CommandExecutionCoordinator(
                 argument.invokeAutocompleteSuspend(event)
             } else {
                 runInterruptible(options.dispatcher) {
-                    argument.invokeAutocomplete(event)
-                }
+                    runCatching { argument.invokeAutocomplete(event) }
+                }.getOrThrow()
             }
         }
     }
@@ -147,9 +149,12 @@ internal class CommandExecutionCoordinator(
         val job = executionScope.launch {
             try {
                 if (timeoutMillis != null) {
+                    // Preserve the original handler failure across the timeout boundary too.
+                    // getOrThrow rethrows any captured cancellation; a cancelled timeout job
+                    // still makes withTimeout itself throw.
                     withTimeout(timeoutMillis) {
-                        block()
-                    }
+                        runCatching { block() }
+                    }.getOrThrow()
                 } else {
                     block()
                 }
@@ -184,7 +189,7 @@ internal class CommandExecutionCoordinator(
             )
 
             is CancellationException -> CommandCancelledException(executable.name, throwable)
-            else -> CommandInvocationException(executable.name, executable.unwrapInvocationFailure(throwable))
+            else -> CommandInvocationException(executable.name, throwable)
         }
     }
 
@@ -205,7 +210,7 @@ internal class CommandExecutionCoordinator(
             )
 
             is CancellationException -> AutocompleteCancelledException(argument.name, throwable)
-            else -> AutocompleteInvocationException(argument.name, argument.unwrapInvocationFailure(throwable))
+            else -> AutocompleteInvocationException(argument.name, throwable)
         }
     }
 

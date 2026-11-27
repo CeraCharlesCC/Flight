@@ -393,31 +393,51 @@ class CommandSyncAndLocalizationTest {
             )
         )
 
-        val backend = object : CommandSyncBackend {
+        val failure = IllegalStateException("boom", IllegalArgumentException("nested cause"))
+        for (synchronous in listOf(false, true)) {
+            val backend = object : CommandSyncBackend {
+                override fun updateGlobal(commands: List<net.dv8tion.jda.api.interactions.commands.build.CommandData>): CompletableFuture<*> {
+                    return CompletableFuture.completedFuture(Unit)
+                }
+
+                override fun updateGuild(guildId: Long, commands: List<net.dv8tion.jda.api.interactions.commands.build.CommandData>): CompletableFuture<*> {
+                    return if (guildId == 1L) {
+                        if (synchronous) throw failure
+                        CompletableFuture.failedFuture<Any>(failure)
+                    } else {
+                        CompletableFuture.completedFuture(Unit)
+                    }
+                }
+            }
+
+            val result = CommandSyncExecutor(backend).execute(plan).join()
+
+            assertContentEquals(
+                listOf(
+                    CommandSyncTargetState.SYNCED,
+                    CommandSyncTargetState.FAILED,
+                    CommandSyncTargetState.SYNCED
+                ),
+                result.targets.map { it.state }
+            )
+            assertSame(failure, result.targets[1].executionError)
+        }
+
+        val failingGlobal = object : CommandSyncBackend {
             override fun updateGlobal(commands: List<net.dv8tion.jda.api.interactions.commands.build.CommandData>): CompletableFuture<*> {
-                return CompletableFuture.completedFuture(Unit)
+                throw failure
             }
 
             override fun updateGuild(guildId: Long, commands: List<net.dv8tion.jda.api.interactions.commands.build.CommandData>): CompletableFuture<*> {
-                return if (guildId == 1L) {
-                    CompletableFuture.failedFuture<Any>(RuntimeException("boom"))
-                } else {
-                    CompletableFuture.completedFuture(Unit)
-                }
+                return CompletableFuture.completedFuture(Unit)
             }
         }
-
-        val result = CommandSyncExecutor(backend).execute(plan).join()
-
+        val globalResult = CommandSyncExecutor(failingGlobal).execute(plan).join()
         assertContentEquals(
-            listOf(
-                CommandSyncTargetState.SYNCED,
-                CommandSyncTargetState.FAILED,
-                CommandSyncTargetState.SYNCED
-            ),
-            result.targets.map { it.state }
+            listOf(CommandSyncTargetState.FAILED, CommandSyncTargetState.SYNCED, CommandSyncTargetState.SYNCED),
+            globalResult.targets.map { it.state }
         )
-        assertEquals("boom", result.targets[1].executionError?.message)
+        assertSame(failure, globalResult.targets.first().executionError)
     }
 
     @Test

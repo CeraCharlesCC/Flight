@@ -16,7 +16,6 @@ import me.devoxin.flight.api.hooks.DefaultCommandEventAdapter
 import me.devoxin.flight.api.localization.CommandLocalizationProvider
 import me.devoxin.flight.api.prefix.DefaultPrefixProvider
 import me.devoxin.flight.api.prefix.PrefixProvider
-import me.devoxin.flight.internal.arguments.ArgParser
 import me.devoxin.flight.internal.parsers.*
 import net.dv8tion.jda.api.entities.Member
 import net.dv8tion.jda.api.entities.Role
@@ -39,6 +38,7 @@ class CommandClientBuilder {
     private var errorHandler: CommandErrorHandler? = null
     private var eventListeners: MutableList<CommandEventAdapter> = mutableListOf()
     private val pendingCogs: MutableList<Cog> = mutableListOf()
+    private val parsers = hashMapOf<Class<*>, Parser<*>>()
     private val ownerIds: MutableSet<Long> = mutableSetOf()
 
 
@@ -224,7 +224,7 @@ class CommandClientBuilder {
         // but Int remains kotlin.Int.
         // See https://youtrack.jetbrains.com/issue/KT-35423
 
-        ArgParser.parsers[klass] = parser
+        parsers[klass] = parser
         return this
     }
 
@@ -238,40 +238,40 @@ class CommandClientBuilder {
     fun registerDefaultParsers(): CommandClientBuilder {
         // Kotlin types and primitives
         val booleanParser = BooleanParser()
-        ArgParser.parsers[Boolean::class.java] = booleanParser
-        ArgParser.parsers[java.lang.Boolean::class.java] = booleanParser
+        parsers[Boolean::class.java] = booleanParser
+        parsers[java.lang.Boolean::class.java] = booleanParser
 
         val doubleParser = DoubleParser()
-        ArgParser.parsers[Double::class.java] = doubleParser
-        ArgParser.parsers[java.lang.Double::class.java] = doubleParser
+        parsers[Double::class.java] = doubleParser
+        parsers[java.lang.Double::class.java] = doubleParser
 
         val floatParser = FloatParser()
-        ArgParser.parsers[Float::class.java] = floatParser
-        ArgParser.parsers[java.lang.Float::class.java] = floatParser
+        parsers[Float::class.java] = floatParser
+        parsers[java.lang.Float::class.java] = floatParser
 
         val intParser = IntParser()
-        ArgParser.parsers[Int::class.java] = intParser
-        ArgParser.parsers[Integer::class.java] = intParser
+        parsers[Int::class.java] = intParser
+        parsers[Integer::class.java] = intParser
 
         val longParser = LongParser()
-        ArgParser.parsers[Long::class.java] = longParser
-        ArgParser.parsers[java.lang.Long::class.java] = longParser
+        parsers[Long::class.java] = longParser
+        parsers[java.lang.Long::class.java] = longParser
 
         // JDA entities
-        ArgParser.parsers[Member::class.java] = MemberParser()
-        ArgParser.parsers[Role::class.java] = RoleParser()
-        ArgParser.parsers[User::class.java] = UserParser()
-        GuildChannelParsers.registerDefaults(ArgParser.parsers)
+        parsers[Member::class.java] = MemberParser()
+        parsers[Role::class.java] = RoleParser()
+        parsers[User::class.java] = UserParser()
+        GuildChannelParsers.registerDefaults(parsers)
 
         // Custom entities
-        ArgParser.parsers[Invite::class.java] = InviteParser()
-        ArgParser.parsers[Emoji::class.java] = EmojiParser.forEmoji()
-        ArgParser.parsers[EmojiUnion::class.java] = EmojiParser.forEmojiUnion()
-        ArgParser.parsers[UnicodeEmoji::class.java] = EmojiParser.forUnicodeEmoji()
-        ArgParser.parsers[CustomEmoji::class.java] = EmojiParser.forCustomEmoji()
-        ArgParser.parsers[String::class.java] = StringParser()
-        ArgParser.parsers[Snowflake::class.java] = SnowflakeParser()
-        ArgParser.parsers[URL::class.java] = UrlParser()
+        parsers[Invite::class.java] = InviteParser()
+        parsers[Emoji::class.java] = EmojiParser.forEmoji()
+        parsers[EmojiUnion::class.java] = EmojiParser.forEmojiUnion()
+        parsers[UnicodeEmoji::class.java] = EmojiParser.forUnicodeEmoji()
+        parsers[CustomEmoji::class.java] = EmojiParser.forCustomEmoji()
+        parsers[String::class.java] = StringParser()
+        parsers[Snowflake::class.java] = SnowflakeParser()
+        parsers[URL::class.java] = UrlParser()
 
         return this
     }
@@ -290,7 +290,7 @@ class CommandClientBuilder {
         val cooldownProvider = this.cooldownProvider ?: DefaultCooldownProvider()
         val commandClient = CommandClient(
             prefixProvider, cooldownProvider, ignoreBots, eventListeners.toList(),
-            executionOptions, ownerIds, commandLocalizationProvider, errorHandler
+            executionOptions, ownerIds, commandLocalizationProvider, errorHandler, parsers
         )
 
         if (helpCommandConfig.enabled) {

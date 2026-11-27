@@ -82,9 +82,13 @@ internal class CommandSyncExecutor(
             return CompletableFuture.completedFuture(target.toResult(CommandSyncTargetState.SKIPPED))
         }
 
-        val action = when (val scope = target.scope) {
-            CommandSyncScope.Global -> backend.updateGlobal(target.payload)
-            is CommandSyncScope.Guild -> backend.updateGuild(scope.guildId, target.payload)
+        val action = try {
+            when (val scope = target.scope) {
+                CommandSyncScope.Global -> backend.updateGlobal(target.payload)
+                is CommandSyncScope.Guild -> backend.updateGuild(scope.guildId, target.payload)
+            }
+        } catch (throwable: Exception) {
+            return CompletableFuture.completedFuture(target.toResult(CommandSyncTargetState.FAILED, throwable.unwrapCompletion()))
         }
 
         return action.handle { _, throwable ->

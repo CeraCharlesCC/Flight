@@ -23,8 +23,9 @@ interface Cog {
     fun onCommandError(ctx: Context, command: CommandFunction, error: Throwable): Boolean = false
 
     /**
-     * Invoked before a command is executed. This check is local to
-     * all commands inside the cog.
+     * Invoked for both command execution and autocomplete. This access check is local to
+     * all commands inside the cog. Keep it side-effect free; autocomplete receives an
+     * [me.devoxin.flight.api.context.AutocompleteContext] and denial returns empty choices.
      *
         * Returning `false` prevents execution and surfaces a
         * [me.devoxin.flight.api.check.CheckType.LOCAL_CHECK] failure through the
@@ -35,8 +36,12 @@ interface Cog {
     fun localCheck(ctx: Context, command: CommandFunction): Boolean = true
 
     /**
-     * Invoked when this Cog gets unloaded, usually through [CommandRegistry.unload].
-     * This can be used as a last-ditch attempt to clean up, or shut down any resources.
+     * Invoked once when the final registered command belonging to this cog instance is removed
+     * from its [CommandRegistry]. Framework-discovered cogs that cannot be registered are also
+     * cleaned up. This can be used to release resources.
+     *
+     * This hook runs synchronously and does not wait for in-flight commands. See [CommandRegistry]
+     * for the unloading and concurrency contract.
      */
     fun unload(): Unit = Unit
 }

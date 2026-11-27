@@ -15,6 +15,7 @@ import me.devoxin.flight.api.autocomplete.AutocompleteHandler
 import me.devoxin.flight.api.check.CheckType
 import me.devoxin.flight.api.command.Cog
 import me.devoxin.flight.api.context.Context
+import me.devoxin.flight.api.context.AutocompleteContext
 import me.devoxin.flight.api.context.MessageContext
 import me.devoxin.flight.api.context.SlashContext
 import me.devoxin.flight.api.execution.BlockingExecutionPolicy
@@ -29,16 +30,24 @@ import me.devoxin.flight.api.exceptions.CommandTimeoutException
 import me.devoxin.flight.api.hooks.DefaultCommandEventAdapter
 import me.devoxin.flight.internal.execution.CommandExecutionCoordinator
 import net.dv8tion.jda.api.JDA
+import net.dv8tion.jda.api.Permission
 import net.dv8tion.jda.api.entities.Guild
 import net.dv8tion.jda.api.entities.Member
+import net.dv8tion.jda.api.entities.SelfMember
 import net.dv8tion.jda.api.entities.Message
 import net.dv8tion.jda.api.entities.User
 import net.dv8tion.jda.api.entities.channel.ChannelType
 import net.dv8tion.jda.api.entities.channel.middleman.GuildMessageChannel
+import net.dv8tion.jda.api.entities.channel.middleman.StandardGuildMessageChannel
 import net.dv8tion.jda.api.entities.channel.middleman.MessageChannel
 import net.dv8tion.jda.api.entities.channel.unions.GuildMessageChannelUnion
 import net.dv8tion.jda.api.entities.channel.unions.MessageChannelUnion
 import net.dv8tion.jda.api.events.interaction.command.CommandAutoCompleteInteractionEvent
+import net.dv8tion.jda.api.events.interaction.command.SlashCommandInteractionEvent
+import net.dv8tion.jda.api.interactions.commands.SlashCommandInteraction
+import net.dv8tion.jda.api.requests.restaction.interactions.AutoCompleteCallbackAction
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.atomic.AtomicInteger
 import net.dv8tion.jda.api.events.message.MessageReceivedEvent
 import net.dv8tion.jda.api.interactions.AutoCompleteQuery
 import net.dv8tion.jda.api.interactions.commands.CommandAutoCompleteInteraction
@@ -343,6 +352,135 @@ class CommandExecutionIntegrationTest {
     }
 
     @Test
+    fun `autocomplete runs shared access checks but not invocation hooks`() {
+        val preInvokes = AtomicInteger()
+        val cog = RestrictedAutocompleteCog()
+        val failures = CopyOnWriteArrayList<CommandFailure>()
+        val adapter = object : DefaultCommandEventAdapter() {
+            override fun onCommandAccessCheck(ctx: Context, command: CommandFunction): Boolean {
+                return ctx.author.idLong != 44L
+            }
+            override fun onCommandPreInvoke(ctx: Context, command: CommandFunction): Boolean {
+                preInvokes.incrementAndGet()
+                return true
+            }
+        }
+        val client = CommandClient.builder()
+            .setPrefixes("!")
+            .setOwnerIds(42L, 43L, 44L)
+            .configureDefaultHelpCommand { enabled = false }
+            .addEventListeners(adapter)
+            .setErrorHandler { failures += it }
+            .build()
+        try {
+            client.commands.register(cog)
+            val replies = mutableListOf<List<JdaCommand.Choice>>()
+            val denied: (List<JdaCommand.Choice>) -> Unit = { replies += it }
+            for (id in listOf(41L, 43L, 44L, 45L)) {
+                client.onEvent(autocompleteEvent("restrictedlookup", invokingUser = userProxy(id), onChoices = denied))
+            }
+            assertEquals(4, replies.size)
+            assertTrue(replies.all { it.isEmpty() })
+            assertEquals(0, cog.calls.get())
+            assertEquals(0, preInvokes.get())
+            assertTrue(failures.isEmpty())
+
+            client.onEvent(autocompleteEvent("restrictedlookup", invokingUser = userProxy(42L)))
+            assertTrue(cog.started.await(3, TimeUnit.SECONDS))
+            assertEquals(1, cog.calls.get())
+            assertEquals(0, preInvokes.get())
+        } finally {
+            client.shutdown()
+        }
+    }
+
+    @Test
+    fun `autocomplete enforces guild subcommand permission and NSFW restrictions`() {
+        val cog = GuildAutocompleteCog()
+        val failures = mutableListOf<CommandFailure>()
+        val client = CommandClient.builder()
+            .configureDefaultHelpCommand { enabled = false }
+            .setErrorHandler { failures += it }
+            .build()
+        try {
+            client.commands.register(cog)
+            val replies = mutableListOf<List<JdaCommand.Choice>>()
+            val denied: (List<JdaCommand.Choice>) -> Unit = { replies += it }
+            client.onEvent(autocompleteEvent("scopedlookup", onChoices = denied))
+            client.onEvent(autocompleteEvent("scopedlookup", guildId = 999L, onChoices = denied))
+            client.onEvent(autocompleteEvent("groupedlookup", group = "staff", subcommand = "private", onChoices = denied))
+            client.onEvent(autocompleteEvent("permissionlookup", guildId = 123L, userHasPermission = false, onChoices = denied))
+            client.onEvent(autocompleteEvent("permissionlookup", guildId = 123L, botHasPermission = false, onChoices = denied))
+            client.onEvent(autocompleteEvent("permissionlookup", guildId = 123L, nsfw = false, onChoices = denied))
+            assertEquals(6, replies.size)
+            assertTrue(replies.all { it.isEmpty() })
+            assertTrue(failures.isEmpty())
+            assertEquals(0, cog.calls.get())
+
+            client.onEvent(autocompleteEvent("permissionlookup", guildId = 123L))
+            assertTrue(cog.started.await(3, TimeUnit.SECONDS))
+            assertEquals(1, cog.calls.get())
+        } finally {
+            client.shutdown()
+        }
+    }
+
+    @Test
+    fun `failed autocomplete access check returns empty choices and reports the error`() {
+        val cog = RestrictedAutocompleteCog()
+        val failures = mutableListOf<CommandFailure>()
+        val client = CommandClient.builder()
+            .setOwnerIds(43L)
+            .configureDefaultHelpCommand { enabled = false }
+            .setErrorHandler { failures += it }
+            .build()
+        try {
+            client.commands.register(cog)
+            cog.checkFailure = IllegalStateException("access check failed")
+            val replies = mutableListOf<List<JdaCommand.Choice>>()
+            client.onEvent(autocompleteEvent("restrictedlookup", invokingUser = userProxy(43L), onChoices = { replies += it }))
+            assertEquals(listOf(emptyList<JdaCommand.Choice>()), replies)
+            val failure = failures.single() as CommandFailure.AutocompleteFailure
+            assertSame(cog.checkFailure, failure.error)
+            assertEquals(0, cog.calls.get())
+        } finally {
+            client.shutdown()
+        }
+    }
+
+    @Test
+    fun `missing required slash option reports parse failure with its context`() {
+        val cog = RestrictedAutocompleteCog()
+        val failures = mutableListOf<CommandFailure>()
+        val client = CommandClient.builder()
+            .setOwnerIds(42L)
+            .configureDefaultHelpCommand { enabled = false }
+            .setErrorHandler { failures += it }
+            .build()
+        try {
+            client.commands.register(cog)
+            val jda = proxy<JDA>()
+            val interaction = proxyWithArgs<SlashCommandInteraction> { method, _ ->
+                when (method.name) {
+                    "getJDA" -> jda
+                    "getName" -> "restrictedlookup"
+                    "getUser" -> userProxy(42L)
+                    "getChannel" -> interactionChannel()
+                    "getOptions" -> emptyList<Any>()
+                    else -> defaultValue(method.returnType)
+                }
+            }
+            client.onEvent(SlashCommandInteractionEvent(jda, 0L, interaction))
+            val failure = failures.single() as CommandFailure.ParseFailure
+            assertTrue(failure.context is SlashContext)
+            assertEquals("restrictedlookup", failure.command.name)
+            assertTrue(failure.error.message!!.contains("query"))
+        } finally {
+            client.shutdown()
+        }
+    }
+
+    @Test
     fun `autocomplete invocation failures preserve cause through client level error handling`() {
         val adapter = ExecutionRecordingAdapter()
         val cog = AutocompleteInvocationFailureCog()
@@ -557,7 +695,7 @@ class CommandExecutionIntegrationTest {
 class InvocationFailureCog(
     private val hookOrder: MutableList<String>
 ) : Cog {
-    val failure: IllegalStateException = IllegalStateException("command boom")
+    val failure: IllegalStateException = IllegalStateException("command boom", IllegalArgumentException("nested cause"))
 
     @Command
     fun explode(ctx: MessageContext) {
@@ -650,7 +788,7 @@ class AutocompleteTimeoutCog : Cog {
 }
 
 class AutocompleteInvocationFailureCog : Cog {
-    val failure: IllegalStateException = IllegalStateException("autocomplete boom")
+    val failure: IllegalStateException = IllegalStateException("autocomplete boom", IllegalArgumentException("nested cause"))
 
     @Command(description = "Lookup fail")
     fun lookupFail(ctx: SlashContext, @Autocomplete(InvocationFailureAutocompleteHandler::class) query: String) = Unit
@@ -681,6 +819,54 @@ class ReusableAutocompleteCog : Cog {
 class MismatchedAutocompleteCog : Cog {
     @Command(description = "Mismatch")
     fun mismatch(ctx: SlashContext, @Autocomplete(ReusableObjectAutocompleteHandler::class) query: String) = Unit
+}
+
+class RestrictedAutocompleteCog : Cog {
+    val calls = AtomicInteger()
+    val started = CountDownLatch(1)
+    var checkFailure: Throwable? = null
+
+    @Command(description = "Restricted lookup", developerOnly = true)
+    fun restrictedlookup(ctx: SlashContext, @Autocomplete(RestrictedAutocompleteHandler::class) query: String) = Unit
+
+    override fun localCheck(ctx: Context, command: CommandFunction): Boolean {
+        checkFailure?.let { throw it }
+        if (ctx is AutocompleteContext) assertEquals("query", ctx.event.focusedOption.name)
+        return ctx.author.idLong == 42L
+    }
+}
+
+object RestrictedAutocompleteHandler : AutocompleteHandler<RestrictedAutocompleteCog> {
+    override suspend fun complete(cog: RestrictedAutocompleteCog, event: CommandAutoCompleteInteractionEvent) {
+        cog.calls.incrementAndGet()
+        cog.started.countDown()
+    }
+}
+
+class GuildAutocompleteCog : Cog {
+    val calls = AtomicInteger()
+    val started = CountDownLatch(1)
+
+    @GuildIds([123L])
+    @Command(description = "Scoped lookup")
+    fun scopedlookup(ctx: SlashContext, @Autocomplete(GuildAutocompleteHandler::class) query: String) = Unit
+
+    @Command(description = "Grouped lookup")
+    @SubCommandGroup(name = "staff")
+    fun groupedlookup(ctx: SlashContext) = Unit
+
+    @SubCommand(parent = "groupedlookup", group = "staff", name = "private", guildOnly = true)
+    fun privateLookup(ctx: SlashContext, @Autocomplete(GuildAutocompleteHandler::class) query: String) = Unit
+
+    @Command(description = "Permission lookup", nsfw = true, userPermissions = [Permission.MESSAGE_MANAGE], botPermissions = [Permission.MESSAGE_SEND])
+    fun permissionlookup(ctx: SlashContext, @Autocomplete(GuildAutocompleteHandler::class) query: String) = Unit
+}
+
+object GuildAutocompleteHandler : AutocompleteHandler<GuildAutocompleteCog> {
+    override suspend fun complete(cog: GuildAutocompleteCog, event: CommandAutoCompleteInteractionEvent) {
+        cog.calls.incrementAndGet()
+        cog.started.countDown()
+    }
 }
 
 object TimeoutAutocompleteHandler : AutocompleteHandler<AutocompleteTimeoutCog> {
@@ -869,12 +1055,43 @@ private fun autocompleteEvent(
     focusedOption: String = "query",
     group: String? = null,
     subcommand: String? = null,
-    invokingUser: User = userProxy(42L)
+    invokingUser: User = userProxy(42L),
+    guildId: Long? = null,
+    userHasPermission: Boolean = true,
+    botHasPermission: Boolean = true,
+    nsfw: Boolean = true,
+    onChoices: (List<JdaCommand.Choice>) -> Unit = {}
 ): CommandAutoCompleteInteractionEvent {
     val jda = proxy<JDA>()
-    val channel = interactionChannel()
+    val guild = guildId?.let { id ->
+        proxy<Guild> { method ->
+            when (method.name) {
+                "getIdLong" -> id
+                "getSelfMember" -> proxy<SelfMember> { memberMethod ->
+                    if (memberMethod.name == "hasPermission") botHasPermission else defaultValue(memberMethod.returnType)
+                }
+                else -> defaultValue(method.returnType)
+            }
+        }
+    }
+    val member = guild?.let {
+        proxy<Member> { method ->
+            if (method.name == "hasPermission") userHasPermission else defaultValue(method.returnType)
+        }
+    }
+    val channel = if (guild == null) interactionChannel() else proxyWithArgs<MessageChannelUnion>(
+        StandardGuildMessageChannel::class.java,
+        GuildMessageChannelUnion::class.java
+    ) { method, _ ->
+        when (method.name) {
+            "getType", "getChannelType" -> ChannelType.TEXT
+            "getGuild" -> guild
+            "isNSFW" -> nsfw
+            else -> defaultValue(method.returnType)
+        }
+    }
     val query = createAutoCompleteQuery(focusedOption)
-    val interaction = proxyWithArgs<CommandAutoCompleteInteraction> { method, _ ->
+    val interaction = proxyWithArgs<CommandAutoCompleteInteraction> { method, args ->
         when (method.name) {
             "getName" -> name
             "getFocusedOption" -> query
@@ -882,12 +1099,26 @@ private fun autocompleteEvent(
             "getSubcommandName" -> subcommand
             "getUser" -> invokingUser
             "getChannel" -> channel
-            "getGuild" -> null
-            "getMember" -> null
-            "isFromGuild" -> false
+            "getGuild" -> guild
+            "getGuildChannel" -> channel.takeIf { guild != null }
+            "getMember" -> member
+            "isFromGuild" -> guild != null
             "isAcknowledged" -> false
             "getJDA" -> jda
             "getCommandType" -> JdaCommand.Type.SLASH
+            "replyChoices" -> {
+                @Suppress("UNCHECKED_CAST")
+                val choices = (args!![0] as Collection<JdaCommand.Choice>).toList()
+                proxy<AutoCompleteCallbackAction> { action ->
+                    when (action.name) {
+                        "submit" -> {
+                            onChoices(choices)
+                            CompletableFuture.completedFuture<Void>(null)
+                        }
+                        else -> defaultValue(action.returnType)
+                    }
+                }
+            }
             "getOptions" -> emptyList<Any>()
             else -> defaultValue(method.returnType)
         }

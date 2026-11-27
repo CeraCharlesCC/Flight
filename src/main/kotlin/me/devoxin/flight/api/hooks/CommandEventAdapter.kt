@@ -43,7 +43,14 @@ interface CommandEventAdapter {
     fun onUnknownCommand(event: MessageReceivedEvent, command: String, args: List<String>)
 
     /**
-     * Invoked before a command is executed. Useful for logging command usage etc.
+     * Shared authorization check for invocation and autocomplete. Keep this side-effect free;
+     * autocomplete receives an AutocompleteContext and a denial returns empty choices.
+     */
+    fun onCommandAccessCheck(ctx: Context, command: CommandFunction): Boolean = true
+
+    /**
+     * Invoked before a command is executed, after access checks. Never called for autocomplete.
+     * Use [onCommandAccessCheck] for authorization rather than invocation-specific hooks.
      *
      * @return True, if the command should still be executed
      */

@@ -11,12 +11,10 @@ class MemberParser : Parser<Member> {
             snowflake != null -> ctx.message.mentions.members.firstOrNull { it.user.idLong == snowflake }
                 ?: ctx.guild?.getMemberById(snowflake)
 
-            param.length > 5 && param[param.length - 5] == '#' -> {
-                val tag = param.split("#")
-                ctx.guild?.memberCache?.find { (it.user.discriminator != "0000" && it.user.name == tag[0]) || it.user.asTag == param }
-            }
+            param.length > 5 && param[param.length - 5] == '#' ->
+                ctx.guild?.memberCache?.singleOrNull { it.user.asTag == param }
 
-            else -> ctx.guild?.memberCache?.firstOrNull { it.user.name == param }
+            else -> ctx.guild?.memberCache?.singleOrNull { it.user.name == param }
         }
 
         return member

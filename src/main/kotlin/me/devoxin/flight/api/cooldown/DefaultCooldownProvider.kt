@@ -1,6 +1,7 @@
 package me.devoxin.flight.api.cooldown
 
 import me.devoxin.flight.api.CommandFunction
+import net.dv8tion.jda.api.interactions.commands.Command as JdaCommand
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -15,27 +16,28 @@ class DefaultCooldownProvider : CooldownProvider {
         command: CommandFunction
     ): Boolean {
         val bucket = buckets.computeIfAbsent(bucketType) { Bucket() }
-        return bucket.tryAcquire(id, command.name, time)
+        return bucket.tryAcquire(id, command.identity, time)
     }
 
     override fun isOnCooldown(id: Long, bucket: BucketType, command: CommandFunction): Boolean {
-        return buckets[bucket]?.isOnCooldown(id, command.name) ?: false
+        return buckets[bucket]?.isOnCooldown(id, command.identity) ?: false
     }
 
     override fun getCooldownTime(id: Long, bucket: BucketType, command: CommandFunction): Long {
-        return buckets[bucket]?.getCooldownRemainingTime(id, command.name) ?: 0L
+        return buckets[bucket]?.getCooldownRemainingTime(id, command.identity) ?: 0L
     }
 
     override fun setCooldown(id: Long, bucket: BucketType, time: Long, command: CommandFunction) {
-        buckets.computeIfAbsent(bucket) { Bucket() }.setCooldown(id, time, command.name)
+        buckets.computeIfAbsent(bucket) { Bucket() }.setCooldown(id, time, command.identity)
     }
 
     override fun removeCooldown(id: Long, bucket: BucketType, command: CommandFunction) {
-        buckets[bucket]?.removeCooldown(id, command.name)
+        buckets[bucket]?.removeCooldown(id, command.identity)
     }
 
     override fun clearCooldowns(command: CommandFunction) {
-        buckets.values.forEach { it.clearCooldown(command.name) }
+        val key = command.identity
+        buckets.values.forEach { it.clearCooldown(key) }
     }
 
     override fun clearCooldowns(id: Long, bucket: BucketType) {
@@ -51,22 +53,27 @@ class DefaultCooldownProvider : CooldownProvider {
         buckets.clear()
     }
 
-    class Bucket {
-        private val sweeperThread = Executors.newSingleThreadScheduledExecutor()
-        private val cooldowns = ConcurrentHashMap<Long, MutableMap<String, Long>>()
+    private val CommandFunction.identity: CommandIdentity
+        get() = CommandIdentity(normalizedName, applicationCommandType)
 
-        fun tryAcquire(id: Long, commandName: String, time: Long): Boolean {
+    private data class CommandIdentity(val name: String, val type: JdaCommand.Type?)
+
+    private class Bucket {
+        private val sweeperThread = Executors.newSingleThreadScheduledExecutor()
+        private val cooldowns = ConcurrentHashMap<Long, MutableMap<CommandIdentity, Long>>()
+
+        fun tryAcquire(id: Long, commandKey: CommandIdentity, time: Long): Boolean {
             val now = System.currentTimeMillis()
             val expiresAt = now + time
 
             var acquired = false
 
             cooldowns.compute(id) { _, existing ->
-                val map = existing ?: ConcurrentHashMap<String, Long>()
+                val map = existing ?: ConcurrentHashMap<CommandIdentity, Long>()
 
-                val current = map[commandName]
+                val current = map[commandKey]
                 if (current == null || current <= now) {
-                    map[commandName] = expiresAt
+                    map[commandKey] = expiresAt
                     acquired = true
                 }
 
@@ -74,37 +81,37 @@ class DefaultCooldownProvider : CooldownProvider {
             }
 
             if (acquired) {
-                scheduleCooldownCleanup(id, commandName, expiresAt, time)
+                scheduleCooldownCleanup(id, commandKey, expiresAt, time)
             }
 
             return acquired
         }
 
-        fun isOnCooldown(id: Long, commandName: String): Boolean {
-            return getCooldownRemainingTime(id, commandName) > 0L
+        fun isOnCooldown(id: Long, commandKey: CommandIdentity): Boolean {
+            return getCooldownRemainingTime(id, commandKey) > 0L
         }
 
-        fun getCooldownRemainingTime(id: Long, commandName: String): Long {
-            val expiresAt = cooldowns[id]?.get(commandName) ?: return 0L
+        fun getCooldownRemainingTime(id: Long, commandKey: CommandIdentity): Long {
+            val expiresAt = cooldowns[id]?.get(commandKey) ?: return 0L
             val remaining = expiresAt - System.currentTimeMillis()
             return remaining.coerceAtLeast(0L)
         }
 
-        fun setCooldown(id: Long, time: Long, commandName: String) {
+        fun setCooldown(id: Long, time: Long, commandKey: CommandIdentity) {
             val expiresAt = System.currentTimeMillis() + time
 
             cooldowns.compute(id) { _, existing ->
                 val entityCooldowns = existing ?: ConcurrentHashMap()
-                entityCooldowns[commandName] = expiresAt
+                entityCooldowns[commandKey] = expiresAt
                 entityCooldowns
             }
 
-            scheduleCooldownCleanup(id, commandName, expiresAt, time)
+            scheduleCooldownCleanup(id, commandKey, expiresAt, time)
         }
 
         private fun scheduleCooldownCleanup(
             id: Long,
-            commandName: String,
+            commandKey: CommandIdentity,
             expiresAt: Long,
             delay: Long
         ) {
@@ -117,10 +124,10 @@ class DefaultCooldownProvider : CooldownProvider {
                             return@compute null
                         }
 
-                        val stored = map[commandName]
+                        val stored = map[commandKey]
 
                         if (stored != null && stored == expiresAt && stored <= now) {
-                            map.remove(commandName)
+                            map.remove(commandKey)
                         }
 
                         map.ifEmpty { null }
@@ -131,17 +138,17 @@ class DefaultCooldownProvider : CooldownProvider {
             )
         }
 
-        fun removeCooldown(id: Long, commandName: String) {
+        fun removeCooldown(id: Long, commandKey: CommandIdentity) {
             cooldowns.computeIfPresent(id) { _, map ->
-                map.remove(commandName)
+                map.remove(commandKey)
                 map.ifEmpty { null }
             }
         }
 
-        fun clearCooldown(commandName: String) {
+        fun clearCooldown(commandKey: CommandIdentity) {
             cooldowns.keys.forEach { id ->
                 cooldowns.computeIfPresent(id) { _, map ->
-                    map.remove(commandName)
+                    map.remove(commandKey)
                     map.ifEmpty { null }
                 }
             }

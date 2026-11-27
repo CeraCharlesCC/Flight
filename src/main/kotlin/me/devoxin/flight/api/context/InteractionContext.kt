@@ -35,11 +35,17 @@ abstract class InteractionContext(
     override val guildLocale: DiscordLocale
         get() = event.guildLocale
 
+    @Volatile
     var replied = false
-        protected set
+        private set
+    @Volatile
     var deferred = false
-        protected set
+        private set
 
+    private val responseLock = Any()
+    private var responseTail = CompletableFuture.completedFuture<Void>(null)
+
+    /** Whether an acknowledgement has succeeded or JDA reports it; pending responses are serialized internally. */
     val isAcknowledged: Boolean
         get() = deferred || replied || event.isAcknowledged
 
@@ -70,9 +76,9 @@ abstract class InteractionContext(
      * This will only call the raw interaction reply API with no special handling.
      * Use [respond] or [respondAsync] to handle things such as deferral or already acknowledged events.
      */
-    fun reply(modal: Modal): CompletableFuture<Void> {
+    fun reply(modal: Modal): CompletableFuture<Void> = serializeResponse {
         requireUnacknowledged("reply with a modal")
-        return updateStateOnSuccess(event.replyModal(modal).submit()) {
+        updateStateOnSuccess(event.replyModal(modal).submit()) {
             replied = true
         }
     }
@@ -81,7 +87,10 @@ abstract class InteractionContext(
      * This will only call the raw interaction reply API with no special handling.
      * Use [respond] or [respondAsync] to handle things such as deferral or already acknowledged events.
      */
-    fun reply(message: MessageCreateData, ephemeral: Boolean = false): CompletableFuture<InteractionHook> {
+    fun reply(message: MessageCreateData, ephemeral: Boolean = false): CompletableFuture<InteractionHook> =
+        serializeResponse { replyNow(message, ephemeral) }
+
+    private fun replyNow(message: MessageCreateData, ephemeral: Boolean): CompletableFuture<InteractionHook> {
         requireUnacknowledged("reply to the interaction")
         return updateStateOnSuccess(event.reply(message).setEphemeral(ephemeral).submit()) {
             replied = true
@@ -138,7 +147,10 @@ abstract class InteractionContext(
     /**
      * This will only call [InteractionHook.editOriginal] with no special handling.
      */
-    fun editOriginal(message: MessageEditData): CompletableFuture<Message> {
+    fun editOriginal(message: MessageEditData): CompletableFuture<Message> =
+        serializeResponse { editOriginalNow(message) }
+
+    private fun editOriginalNow(message: MessageEditData): CompletableFuture<Message> {
         requireAcknowledged("edit the original interaction response")
         return updateStateOnSuccess(event.hook.editOriginal(message).submit()) {
             replied = true
@@ -184,7 +196,10 @@ abstract class InteractionContext(
     /**
      * This will only call [InteractionHook.sendMessage] with no special handling.
      */
-    fun followup(message: MessageCreateData, ephemeral: Boolean = false): CompletableFuture<Message> {
+    fun followup(message: MessageCreateData, ephemeral: Boolean = false): CompletableFuture<Message> =
+        serializeResponse { followupNow(message, ephemeral) }
+
+    private fun followupNow(message: MessageCreateData, ephemeral: Boolean): CompletableFuture<Message> {
         requireAcknowledged("send a follow-up message")
         return event.hook.sendMessage(message).setEphemeral(ephemeral).submit()
     }
@@ -338,22 +353,59 @@ abstract class InteractionContext(
         respond(builder, ephemeral).await()
     }
 
-    internal fun defer0(ephemeral: Boolean): CompletableFuture<InteractionHook> {
+    internal fun defer0(ephemeral: Boolean): CompletableFuture<InteractionHook> = serializeResponse {
         if (isAcknowledged) {
-            return CompletableFuture.completedFuture(event.hook)
-        }
-
-        return updateStateOnSuccess(event.deferReply(ephemeral).submit()) {
-            deferred = true
+            CompletableFuture.completedFuture(event.hook)
+        } else {
+            updateStateOnSuccess(event.deferReply(ephemeral).submit()) {
+                deferred = true
+            }
         }
     }
 
-    internal fun respond0(message: MessageCreateData, ephemeral: Boolean = false): CompletableFuture<*> {
-        return when {
-            replied -> followup(message, ephemeral)
-            isAcknowledged -> editOriginal(MessageEditData.fromCreateData(message))
-            else -> reply(message, ephemeral)
+    internal fun respond0(message: MessageCreateData, ephemeral: Boolean = false): CompletableFuture<*> =
+        serializeResponse<Any?> {
+            when {
+                replied -> followupNow(message, ephemeral)
+                isAcknowledged -> editOriginalNow(MessageEditData.fromCreateData(message))
+                else -> replyNow(message, ephemeral)
+            }
         }
+
+    /**
+     * Reserve a turn before constructing/submitting the REST action. Later callers wait for the
+     * previous action (including its state update), even on failure. Caller cancellation does not
+     * release the turn early: a submitted REST action may still acknowledge the interaction.
+     *
+     * If there is no previous action in flight, synchronous validation errors still throw directly.
+     * Queued actions instead deliver validation failures through their returned future.
+     */
+    private fun <T> serializeResponse(action: () -> CompletableFuture<out T>): CompletableFuture<T> {
+        val turn = CompletableFuture<Void>()
+        val previous = synchronized(responseLock) {
+            responseTail.also { responseTail = turn }
+        }
+        val result = CompletableFuture<T>()
+
+        fun start(propagate: Boolean) {
+            val submitted = try {
+                action()
+            } catch (error: Throwable) {
+                turn.complete(null)
+                result.completeExceptionally(error)
+                if (propagate) throw error
+                return
+            }
+            submitted.whenComplete { value, error ->
+                turn.complete(null)
+                if (error == null) result.complete(value) else result.completeExceptionally(error)
+            }
+        }
+
+        // Do not execute the next operation and its arbitrary public future callbacks inline
+        // from turn.complete(): they may wait for the preceding public future to complete.
+        if (previous.isDone) start(true) else previous.whenCompleteAsync { _, _ -> start(false) }
+        return result
     }
 
     private fun requireUnacknowledged(action: String) {
