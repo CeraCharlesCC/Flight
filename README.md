@@ -2,7 +2,7 @@
 
 [![Release](https://jitpack.io/v/CeraCharlesCC/Flight.svg)](https://jitpack.io/#CeraCharlesCC/Flight)
 
-Release target: **5.1.10**. See [build and release instructions](docs/new-feature-and-migration.md#building-and-release-versions).
+Release target: **5.1.12**. See [build and release instructions](docs/new-feature-and-migration.md#building-and-release-versions).
 
 Flight is a Kotlin command framework for JDA 6. It supports slash commands, context menus, optional message commands, typed argument parsers, and explicit command registration and synchronization.
 
@@ -10,7 +10,7 @@ Requires Java 17+, Kotlin/JVM targeting Java 17, JDA 6, and JDA's `AnnotatedEven
 
 ## Installation
 
-These examples target **5.1.10**. The release tag and the package on your chosen registry must be published before these coordinates resolve. Add JDA separately because Flight declares it as a compile-only dependency.
+These examples target **5.1.12**. The release tag and the package on your chosen registry must be published before these coordinates resolve. Add JDA separately because Flight declares it as a compile-only dependency.
 
 ### JitPack (public, no token required)
 
@@ -23,7 +23,7 @@ repositories {
 }
 
 dependencies {
-  implementation("com.github.CeraCharlesCC:Flight:5.1.10")
+  implementation("com.github.CeraCharlesCC:Flight:5.1.12")
   implementation("net.dv8tion:JDA:6.1.2")
 }
 ```
@@ -47,7 +47,7 @@ repositories {
 }
 
 dependencies {
-  implementation("io.github.ceracharlescc:flight-jda6:5.1.10")
+  implementation("io.github.ceracharlescc:flight-jda6:5.1.12")
   implementation("net.dv8tion:JDA:6.1.2")
 }
 ```

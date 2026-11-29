@@ -20,7 +20,7 @@ This guide describes the current source tree. Use a release containing the APIs 
 
 ## Installation
 
-These examples target **5.1.10**. The release tag and the package on your chosen registry must be published before these coordinates resolve. Add JDA separately because Flight declares it as a compile-only dependency.
+These examples target **5.1.12**. The release tag and the package on your chosen registry must be published before these coordinates resolve. Add JDA separately because Flight declares it as a compile-only dependency.
 
 ### JitPack (public, no token required)
 
@@ -33,7 +33,7 @@ repositories {
 }
 
 dependencies {
-  implementation("com.github.CeraCharlesCC:Flight:5.1.10")
+  implementation("com.github.CeraCharlesCC:Flight:5.1.12")
   implementation("net.dv8tion:JDA:6.1.2")
 }
 ```
@@ -57,7 +57,7 @@ repositories {
 }
 
 dependencies {
-  implementation("io.github.ceracharlescc:flight-jda6:5.1.10")
+  implementation("io.github.ceracharlescc:flight-jda6:5.1.12")
   implementation("net.dv8tion:JDA:6.1.2")
 }
 ```
@@ -501,7 +501,7 @@ If you are updating older Flight usage, the biggest changes are:
 
 ## Building and release versions
 
-`gradle.properties` is the release version authority and currently specifies **5.1.10**. Release tags use that exact value, without a leading `v`. The build rejects a different release tag instead of silently overriding an outdated version.
+`gradle.properties` is the release version authority and currently specifies **5.1.12**. Release tags use that exact value, without a leading `v`. The build rejects a different release tag instead of silently overriding an outdated version.
 
 Run `./gradlew clean build` to compile and run the tests. CI validates both GitHub Packages and JitPack publication modes, and tag pushes also check the tag against `gradle.properties`. `flight.txt` is generated under `build/`, and both binary and sources JARs embed the effective version and Git revision. Old generated files in `src/main/resources` are ignored.
 
@@ -519,9 +519,9 @@ python3 scripts/verify-publication.py --repository /tmp/flight-m2
 To reproduce JitPack's release build locally (Python 3 is required for verification):
 
 ```sh
-export JITPACK=true VERSION=5.1.10
+export JITPACK=true VERSION=5.1.12
 ./gradlew clean build publishToMavenLocal -Dmaven.repo.local=/tmp/flight-jitpack-m2
 python3 scripts/verify-publication.py --repository /tmp/flight-jitpack-m2
 ```
 
-For a release, commit the version and publication changes first, create and push tag `5.1.10` at that commit, and publish the GitHub release for that tag. Check that **Publish GitHub Package** succeeds. Request `com.github.CeraCharlesCC:Flight:5.1.10` from JitPack to trigger its separate build and check its build log. Do not move old tags to repair existing artifacts: use a new version. Historical 5.1.1 artifacts were built with the old 5.1.0 source version and are not repaired by these changes.
+For a release, commit the version and publication changes first, create and push tag `5.1.12` at that commit, and publish the GitHub release for that tag. Check that **Publish GitHub Package** succeeds. Request `com.github.CeraCharlesCC:Flight:5.1.12` from JitPack to trigger its separate build and check its build log. Do not move old tags to repair existing artifacts: use a new version. Historical 5.1.1 artifacts were built with the old 5.1.0 source version and are not repaired by these changes.
